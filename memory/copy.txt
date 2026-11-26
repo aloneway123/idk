@@ -1,0 +1,151 @@
+
+
+Read , lines 115 to 130
+
+Generating patch (8 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd /workspaces/idk/schema\ manger && PYTHONDONTWRITEBYTECODE=1 python test_ui.py
+
+The Textual dashboard now renders a stored Monitor row and its completed-task stop control, and the UI test passes. The dashboard adds no new execution capability: stop still goes through the existing approval gate. I’m now reconciling the two handoff docs for the new dashboard and 30-day acknowledged-output cleanup, then I’ll rerun the full suite once more.
+
+Searched for regex `AGENT_BACKGROUND_TASK_RETENTION_DAYS|DEFAULT_TASK_RETENTION_DAYS|Monitors tab|monitor dashboard` (`**/schema manger/{background_tasks.py,ui.py,test_background_tasks.py,test_ui.py}`), 9 results
+
+Read , lines 64 to 72
+
+Read , lines 9 to 12
+
+Read , lines 18 to 24
+
+Generating patch (16 lines) in , 
+
+
+```
+
+```
+
+```
+
+```
+The dashboard is now backed by the same persisted task records, includes status/output/stop controls, and is verified in Textual. One safety distinction remains important: retention deletes only acknowledged terminal records; active and unacknowledged tasks are preserved. I’m checking keyboard/help consistency and the task-row behavior before the final test pass.
+
+Read , lines 1000 to 1025
+
+Read , lines 1190 to 1215
+
+Read , lines 1420 to 1465
+
+Read , lines 65 to 125
+
+Read , lines 170 to 220
+
+Generating patch (64 lines) in , , , 
+
+
+```
+
+```
+
+```
+
+```
+
+```
+
+```
+
+```
+
+```
+
+
+Ran terminal command:  cd /workspaces/idk/schema\ manger && PYTHONDONTWRITEBYTECODE=1 python test_store.py
+
+Ran terminal command:  cd /workspaces/idk/schema\ manger && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+
+Retention now scans all persisted process records, not just the first 100, so older acknowledged logs can’t silently escape the policy. Both the Store test (110+ records) and retention boundary test pass. I’m adding the last dashboard/action regression and updating the handoff’s retention setting before the final full-suite run.
+
+Ran terminal command:  cd /workspaces/idk/schema\ manger && PYTHONDONTWRITEBYTECODE=1 python test_ui.py
+
+I caught an important shutdown edge case while reviewing the dashboard path: `close()` was deleting pending Monitor events, which would defeat the new restart replay guarantee exactly when the app exits. I’m changing shutdown to stop active monitors and suppress their completion wake while preserving already captured outbox events for the next session; I’ll add a restart test for that.
+
+Generating patch (63 lines) in , 
+
+
+```
+
+```
+
+```
+
+```
+
+
+Ran terminal command:  cd /workspaces/idk/schema\ manger && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+
+Shutdown replay now works: a captured Monitor line survives application close and is replayed after manager restart, while the shutdown-cancelled watch does not emit a completion wake. Explicit user stop still discards that Monitor’s queued events. This closes the last durability hole I found in the local event path; I’m syncing the 30-day retention and persistent dashboard status into the notes next.
+
+Generating patch (8 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd /workspaces/idk/schema\ manger && PYTHONDONTWRITEBYTECODE=1 python test_ui.py
+
+Generating patch (16 lines) in , 
+
+Read , lines 66 to 72
+
+Read , lines 68 to 72
+
+Read , lines 9 to 12
+
+The retention change and overview update landed, but the roadmap’s Monitor bullet is still on its older wording. I’m updating that one line now; the open list correctly retains only Windows, child ownership, exact-once/coalescing, and MCP backgrounding.
+
+Generating patch (10 lines) in , 
+
+
+```
+
+```
+
+```
+
+```
+The remaining local gaps are now implemented and recorded: acknowledged terminal task logs expire after 30 days by default (or disable with `AGENT_BACKGROUND_TASK_RETENTION_DAYS=0`), and Textual has a persistent Monitors tab with refresh and approved stop controls. Monitor events now survive UI shutdown; the docs state the at-least-once crash window honestly. I’m running all 42 offline scripts again on this final state.
+
+Ran terminal command:  cd /workspaces/idk/schema\ manger && failures=0 && total=0 && for test in test_*.py; do total=$((total + 1)); if output=$(PYTHONDONTWRITEBYTECODE=1 python "$test" 2>&1); then printf 'PASS %s\n' "$test"; else result=$?; failures=$((failures + 1)); printf 'FAIL %s (exit %s)\n' "$test" "$result"; printf '%s\n' "$output" | tail -35; fi; done; printf 'SUMMARY: %s/%s scripts passed; %s failed\n' "$((total - failures))" "$total" "$failures"; exit "$failures"
+Completed with input:  cd /workspaces/idk/schema\ manger && failures=0 && total=0 && for test in test_*.py; do total=$((total + 1)); if output=$(PYTHONDONTWRITEBYTECODE=1 python "$test" 2>&1); then printf 'PASS %s\n' "$test"; else result=$?; failures=$((failures + 1)); printf 'FAIL %s (exit %s)\n' "$test" "$result"; printf '%s\n' "$output" | tail -35; fi; done; printf 'SUMMARY: %s/%s scripts passed; %s failed\n' "$((total - failures))" "$total" "$failures"; exit "$failures"
+Tool execution failed with exit code 2
+
+The final full sweep is again **40/42**. All process/Monitor/retention/dashboard tests pass; the only failures remain the same code-index fixture skips and missing Pyright reference. I’m checking diagnostics, whitespace, and the final changed-file list now.
+
+Ran terminal command:  cd /workspaces/idk && git diff --check && printf '%s\n' '--- changed source/docs ---' && git status --short -- 'memory/plan_mode.md' 'memory/schema-manager-overview.md' 'schema manger/*.py' 'schema manger/tools/*.py' && printf '%s\n' '--- untracked files ---' && git ls-files --others --exclude-standard
+
+Checked , , , , , , , , , , , , no problems found
+
+Final diagnostics are clean and `git diff --check` passes. The only worktree items I didn’t touch are the user’s untracked `client.py` and `server.py` plus pre-existing tracked bytecode modifications; the remaining uncompleted roadmap items all require either a Windows runner or a separate ownership/transport design rather than a safe local patch.
+
+Created 7 todos
+
+I closed the Nov 25 gaps that can be addressed safely in this Linux workspace:
+
+- **Monitor delivery:** events are stored in a SQLite outbox, replayed after restart and shutdown, delivered in bounded pages, and acknowledged after UI handling. Explicitly stopping a Monitor discards its pending events.
+- **Monitor dashboard:** Textual now has a persistent Monitors tab with refresh and approval-gated stop controls. Chainlit has `/monitors`.
+- **Output cleanup:** `TaskForget` is wired into the runtime and both UIs. Acknowledged terminal tasks and logs are automatically pruned after 30 days by default; set `AGENT_BACKGROUND_TASK_RETENTION_DAYS=0` to disable.
+- **Shortcut coverage:** a UI test backgrounds a real local Bash process with Ctrl+Shift+B.
+- **Handoff notes:** updated `plan_mode.md` and `schema-manager-overview.md`.
+
+**Verification:** all targeted process, Monitor, Store, Bash, Task-control, and UI tests pass. The full offline suite passes **40/42** scripts; the two existing code-intelligence fixture failures remain. Diagnostics and `git diff --check` are clean.
+
+**Still open:** Windows process-tree behavior needs a Windows runner. Child-agent handles and MCP-call backgrounding remain gated until ownership, cancellation, and transport lifetimes are designed without giving unsandboxed workers new powers. Exactly-once wake cannot be guaranteed across a crash spanning the external model turn and local acknowledgement; delivery is at-least-once with stable event IDs for deduplication. No live provider calls were made. I left `client.py`, `server.py`, and existing bytecode changes untouched.
+
+Made changes.
