@@ -12,6 +12,7 @@ from tool import ToolUseContext, ToolResult, build_tool, ValidationResult
 from permission_types import PermissionPassthroughDecision
 from registry import register, clear
 from task_scheduler import FileLeaseRegistry, TaskFileScope
+from store import Store
 from tools.read import ReadTool
 from tools.write import WriteTool
 
@@ -217,6 +218,41 @@ async def main():
     assert r.is_error is False
     assert called["n"] == 1
     print("✅ backfill_observable_input OK")
+
+    clear()
+    side_effect_calls = []
+
+    async def perform_side_effect(input, _context, *_args):
+        side_effect_calls.append(input.x)
+        return ToolResult(data={"written": input.x})
+
+    register(make_tool("SideEffect", perform_side_effect))
+    with tempfile.TemporaryDirectory() as journal_root:
+        store = Store(os.path.join(journal_root, "journal.db"))
+        first_context = make_ctx()
+        first_context.session_id = "side-effect-journal-session"
+        first_context.project_root = journal_root
+        first_context._store = store
+        first_result = await execute_tool({
+            "id": "side-effect-call-1",
+            "name": "SideEffect",
+            "input": {"x": 7},
+        }, first_context)
+        assert not first_result.is_error
+        replay_context = make_ctx()
+        replay_context.session_id = first_context.session_id
+        replay_context.project_root = journal_root
+        replay_context._store = store
+        replay_result = await execute_tool({
+            "id": "side-effect-call-1",
+            "name": "SideEffect",
+            "input": {"x": 7},
+        }, replay_context)
+        assert replay_result.is_error
+        assert "was not run again" in replay_result.result_message.content
+        assert side_effect_calls == [7]
+        store.close()
+    print("✅ Persisted side-effect tool calls are not replayed across contexts")
 
     # ── 12. Task file tools use staged paths but preserve declared-path permissions ──
     clear()

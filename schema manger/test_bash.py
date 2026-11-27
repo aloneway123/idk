@@ -29,8 +29,9 @@ def make_ctx(mode="bypassPermissions"):
 
 
 async def _bash(ctx, command, on_progress=None, **kwargs):
+    tool_use_id = kwargs.pop("_tool_use_id", "tu")
     return await execute_tool(
-        {"id": "tu", "name": "Bash",
+        {"id": tool_use_id, "name": "Bash",
          "input": {"command": command, **kwargs}},
         ctx, on_progress=on_progress,
     )
@@ -101,12 +102,14 @@ async def main():
         ctx = make_ctx()
         ctx.project_root = task_root
         ctx.session_id = "background-bash-test"
+        ctx.query_tracking = {"chainId": "background-bash-turn"}
         ctx._store = Store(os.path.join(task_root, "agent.db"))
         res = await _bash(
             ctx,
             "printf 'detached output\\n'",
             run_in_background=True,
             description="background integration test",
+            _tool_use_id="background-output-call",
         )
         assert not res.is_error, res.result_message.content
         manager = ctx._background_task_manager
@@ -116,6 +119,23 @@ async def main():
         assert completed["output_file"] in res.result_message.content
         with open(completed["output_file"], encoding="utf-8") as output:
             assert output.read() == "detached output\n"
+        marker = os.path.join(task_root, "launch-count.txt")
+        repeated_command = f"printf x >> {marker!r}"
+        first_replay = await _bash(
+            ctx, repeated_command, run_in_background=True,
+            _tool_use_id="background-replay-call",
+        )
+        second_replay = await _bash(
+            ctx, repeated_command, run_in_background=True,
+            _tool_use_id="background-replay-call",
+        )
+        assert first_replay.result_message.content == second_replay.result_message.content
+        replay_task = next(
+            task for task in manager.list_tasks()
+            if first_replay.result_message.content.find(task["task_id"]) >= 0
+        )
+        await manager.wait(replay_task["task_id"])
+        assert open(marker, encoding="utf-8").read() == "x"
         await manager.close()
         ctx._store.close()
     print("✅ Background Bash returns a task handle and Read-compatible output")

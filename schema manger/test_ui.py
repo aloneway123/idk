@@ -2,6 +2,7 @@
 import asyncio
 import os
 import time
+from unittest.mock import patch
 
 os.environ["AGENT_STORE_PATH"] = ":memory:"
 
@@ -125,6 +126,49 @@ async def main():
         monitor_buttons = app.query_one("#monitor-rows").query(Button)
         assert len(monitor_buttons) == 1
         assert monitor_buttons.first().disabled
+        completion_prompts = []
+        completion_task_ids = ("bcompletion01", "bcompletion02")
+        for task_id in completion_task_ids:
+            app.ctx._store.save_process_task(app.ctx.session_id, app.ctx.project_root, {
+                "schema_version": "1.0",
+                "task_id": task_id,
+                "type": "local_bash",
+                "status": "completed",
+                "owner_agent_id": None,
+                "completion_event_id": f"{task_id}:completed",
+                "completion_acknowledged": False,
+                "completion_suppressed": False,
+                "notify_completion": True,
+                "output_file": os.path.join(app.ctx.project_root, f"{task_id}.log"),
+            })
+        with patch.dict(os.environ, {"AGENT_BACKGROUND_TASK_AUTO_WAKE": "1"}), \
+             patch.object(app, "_submit_text", side_effect=completion_prompts.append):
+            for task_id in completion_task_ids:
+                app._on_background_task_complete({
+                    "event_id": f"{task_id}:completed",
+                    "type": "process_completed",
+                    "task_id": task_id,
+                    "session_id": app.ctx.session_id,
+                    "owner_agent_id": None,
+                    "status": "completed",
+                    "exit_code": 0,
+                    "output_file": os.path.join(app.ctx.project_root, f"{task_id}.log"),
+                })
+            app._flush_background_completions()
+        assert len(completion_prompts) == 1
+        assert all(task_id in completion_prompts[0] for task_id in completion_task_ids)
+        wake_id = app._background_notification_prompt_ids[completion_prompts[0]][1]
+        wake_rows = app.ctx._store.list_process_wake_turns(
+            app.ctx.session_id, app.ctx.project_root, states=("queued",),
+        )
+        assert any(wake["wake_id"] == wake_id for wake in wake_rows)
+        assert all(
+            app.ctx._store.get_process_task(
+                app.ctx.session_id, app.ctx.project_root, task_id,
+            )["completion_acknowledged"]
+            for task_id in completion_task_ids
+        )
+        print("✅ Textual coalesces simultaneous task completions into one prompt")
         await pilot.press("h", "i")
         assert composer.text == "hi"
         await pilot.press("ctrl+j")

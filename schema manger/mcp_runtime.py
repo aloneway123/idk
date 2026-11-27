@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 from jsonschema import validate as validate_json_schema
 from jsonschema.validators import validator_for
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession, StdioServerParameters, types as mcp_types
 from mcp.client.auth import OAuthClientProvider
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
@@ -463,9 +463,37 @@ class MCPServerConnection:
     tool_names: list[str]
     requests: asyncio.Queue = field(default_factory=asyncio.Queue)
     worker_task: asyncio.Task | None = None
+    task_call_mode: str | None = None
+    remote_task_ids: set[str] = field(default_factory=set)
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         return await self._request("call_tool", name, arguments)
+
+    async def start_tool_task(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+    ) -> Any:
+        if self.task_call_mode not in {mcp_types.TASK_OPTIONAL, mcp_types.TASK_REQUIRED}:
+            raise RuntimeError("MCP server does not advertise Tasks for tools/call")
+        task = await self._request("start_tool_task", name, arguments)
+        task_id = str(getattr(task, "taskId", ""))
+        if not task_id:
+            raise RuntimeError("MCP server returned a task without an ID")
+        self.remote_task_ids.add(task_id)
+        return task
+
+    async def get_task(self, task_id: str) -> Any:
+        return await self._request("get_task", task_id)
+
+    async def get_task_result(self, task_id: str) -> Any:
+        return await self._request("get_task_result", task_id)
+
+    async def cancel_task(self, task_id: str) -> Any:
+        return await self._request("cancel_task", task_id)
+
+    def release_remote_task(self, task_id: str) -> None:
+        self.remote_task_ids.discard(task_id)
 
     async def close(self) -> None:
         if self.worker_task is None:
@@ -473,6 +501,11 @@ class MCPServerConnection:
         if self.worker_task.done():
             await self.worker_task
             return
+        for task_id in list(self.remote_task_ids):
+            try:
+                await self.cancel_task(task_id)
+            except Exception:
+                pass
         await self._request("close")
         await self.worker_task
 
@@ -810,6 +843,86 @@ class MCPManager:
 
         async def call(input: BaseModel, _context: Any, *_args: Any) -> ToolResult:
             arguments = input.model_dump(exclude_unset=True)
+            if connection.task_call_mode in {
+                mcp_types.TASK_OPTIONAL,
+                mcp_types.TASK_REQUIRED,
+            }:
+                from background_tasks import (
+                    MAX_TASK_TIMEOUT_MS,
+                    get_background_task_manager,
+                    process_tool_idempotency_key,
+                )
+
+                try:
+                    manager = get_background_task_manager(_context)
+                    idempotency_key = process_tool_idempotency_key(
+                        _context, f"mcp:{server_name}:{remote_name}",
+                    )
+                    if idempotency_key is None:
+                        raise ValueError(
+                            "MCP Tasks require a persisted session and tool-call ID",
+                        )
+                    request_hash = hashlib.sha256(json.dumps(
+                        [server_name, remote_name, arguments],
+                        ensure_ascii=True,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        default=str,
+                    ).encode("utf-8")).hexdigest()
+
+                    def result_text(result: Any) -> str:
+                        payload = getattr(result, "result", None)
+                        if payload is None:
+                            payload = getattr(result, "model_extra", None)
+                        if payload is None and hasattr(result, "model_dump"):
+                            payload = result.model_dump(mode="json", by_alias=True)
+                        if isinstance(payload, dict):
+                            content = payload.get("content") or []
+                            texts = [
+                                str(item.get("text", ""))
+                                for item in content
+                                if isinstance(item, dict) and item.get("text") is not None
+                            ]
+                            structured = payload.get("structuredContent")
+                            if structured is not None:
+                                texts.append(json.dumps(structured, ensure_ascii=False, default=str))
+                            if texts:
+                                return "\n".join(texts)
+                        return json.dumps(payload, ensure_ascii=False, default=str)
+
+                    timeout_ms = int(os.environ.get(
+                        "AGENT_MCP_TASK_MAX_RUNTIME_MS", str(MAX_TASK_TIMEOUT_MS),
+                    ))
+                    task = await manager.start_remote_mcp_task(
+                        server_name=server_name,
+                        remote_tool_name=remote_name,
+                        description=f"MCP {qualified_name}",
+                        timeout_ms=max(1, min(timeout_ms, MAX_TASK_TIMEOUT_MS)),
+                        owner_agent_id=getattr(_context, "agent_id", None),
+                        idempotency_key=idempotency_key,
+                        request_hash=request_hash,
+                        start_task=lambda: connection.start_tool_task(
+                            remote_name, arguments,
+                        ),
+                        poll_task=connection.get_task,
+                        fetch_result=connection.get_task_result,
+                        cancel_task=connection.cancel_task,
+                        result_to_text=result_text,
+                        release_task=connection.release_remote_task,
+                    )
+                except Exception as error:
+                    return ToolResult(data={
+                        "is_error": True,
+                        "content": f"MCP background task could not start: {type(error).__name__}.",
+                    })
+                return ToolResult(data={
+                    "is_error": False,
+                    "content": (
+                        f"MCP task `{task['task_id']}` started on server {server_name}. "
+                        f"Use TaskList to inspect it and Read to inspect `{task['output_file']}` "
+                        "after completion. TaskStop sends a best-effort tasks/cancel request."
+                    ),
+                })
             result = await connection.call_tool(remote_name, arguments)
             content = []
             for item in getattr(result, "content", []) or []:
@@ -1025,8 +1138,23 @@ class MCPManager:
 
             session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
             async with asyncio.timeout(MCP_CONNECT_TIMEOUT_SECONDS):
-                await session.initialize()
+                initialized = await session.initialize()
                 listed = await session.list_tools()
+                task_capability = getattr(
+                    getattr(getattr(initialized, "capabilities", None), "tasks", None),
+                    "requests",
+                    None,
+                )
+                tool_task_capability = getattr(task_capability, "tools", None)
+                task_call_mode = getattr(tool_task_capability, "call", None)
+                connection.task_call_mode = (
+                    str(task_call_mode)
+                    if task_call_mode in {
+                        mcp_types.TASK_OPTIONAL,
+                        mcp_types.TASK_REQUIRED,
+                    }
+                    else None
+                )
             if not ready.done():
                 ready.set_result(listed.tools)
 
@@ -1035,14 +1163,58 @@ class MCPManager:
                 if operation == "close":
                     close_reply = reply
                     break
-                if operation != "call_tool":
+                if operation not in {
+                    "call_tool", "start_tool_task", "get_task",
+                    "get_task_result", "cancel_task",
+                }:
                     if not reply.done():
                         reply.set_exception(ValueError(f"Unsupported MCP request {operation!r}"))
                     continue
                 try:
-                    remote_name, tool_arguments = arguments
                     async with asyncio.timeout(MCP_CALL_TIMEOUT_SECONDS):
-                        result = await session.call_tool(remote_name, tool_arguments)
+                        if operation == "call_tool":
+                            remote_name, tool_arguments = arguments
+                            result = await session.call_tool(remote_name, tool_arguments)
+                        elif operation == "start_tool_task":
+                            remote_name, tool_arguments = arguments
+                            result = await session.send_request(
+                                mcp_types.ClientRequest(mcp_types.CallToolRequest(
+                                    params=mcp_types.CallToolRequestParams(
+                                        name=remote_name,
+                                        arguments=tool_arguments,
+                                        task=mcp_types.TaskMetadata(),
+                                    ),
+                                )),
+                                mcp_types.CreateTaskResult,
+                            )
+                            result = result.task
+                        elif operation == "get_task":
+                            result = await session.send_request(
+                                mcp_types.ClientRequest(mcp_types.GetTaskRequest(
+                                    params=mcp_types.GetTaskRequestParams(
+                                        taskId=str(arguments[0]),
+                                    ),
+                                )),
+                                mcp_types.GetTaskResult,
+                            )
+                        elif operation == "get_task_result":
+                            result = await session.send_request(
+                                mcp_types.ClientRequest(mcp_types.GetTaskPayloadRequest(
+                                    params=mcp_types.GetTaskPayloadRequestParams(
+                                        taskId=str(arguments[0]),
+                                    ),
+                                )),
+                                mcp_types.GetTaskPayloadResult,
+                            )
+                        else:
+                            result = await session.send_request(
+                                mcp_types.ClientRequest(mcp_types.CancelTaskRequest(
+                                    params=mcp_types.CancelTaskRequestParams(
+                                        taskId=str(arguments[0]),
+                                    ),
+                                )),
+                                mcp_types.CancelTaskResult,
+                            )
                 except BaseException as error:
                     if not reply.done():
                         reply.set_exception(error)

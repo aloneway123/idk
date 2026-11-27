@@ -30,8 +30,13 @@ import re
 import sqlite3
 import tempfile
 import time
+from typing import Any, Callable
 
 from agent_contracts import TaskLifecycleEvent
+
+
+PROCESS_WAKE_WINDOW_SECONDS = 60
+PROCESS_WAKE_MAX_PER_WINDOW = 6
 
 
 SCHEMA = """
@@ -100,6 +105,28 @@ CREATE TABLE IF NOT EXISTS process_tasks (
 CREATE INDEX IF NOT EXISTS idx_process_tasks_session
     ON process_tasks(session_id, project_root, updated_at);
 
+CREATE TABLE IF NOT EXISTS process_task_idempotency (
+    session_id       TEXT NOT NULL,
+    project_root     TEXT NOT NULL,
+    idempotency_key  TEXT NOT NULL,
+    request_hash     TEXT NOT NULL,
+    task_id          TEXT NOT NULL,
+    created_at       REAL NOT NULL,
+    PRIMARY KEY (session_id, project_root, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS tool_execution_journal (
+    session_id    TEXT NOT NULL,
+    project_root  TEXT NOT NULL,
+    tool_use_id   TEXT NOT NULL,
+    tool_name     TEXT NOT NULL,
+    request_hash  TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL,
+    PRIMARY KEY (session_id, project_root, tool_use_id)
+);
+
 CREATE TABLE IF NOT EXISTS process_events (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id   TEXT NOT NULL,
@@ -112,6 +139,39 @@ CREATE TABLE IF NOT EXISTS process_events (
 );
 CREATE INDEX IF NOT EXISTS idx_process_events_pending
     ON process_events(session_id, project_root, id);
+
+CREATE TABLE IF NOT EXISTS process_wake_turns (
+    wake_id       TEXT PRIMARY KEY,
+    session_id    TEXT NOT NULL,
+    project_root  TEXT NOT NULL,
+    owner_agent_id TEXT,
+    prompt        TEXT NOT NULL,
+    event_ids     TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_process_wake_turns_session
+    ON process_wake_turns(session_id, project_root, state, created_at);
+
+CREATE TABLE IF NOT EXISTS process_wake_receipts (
+    session_id    TEXT NOT NULL,
+    project_root  TEXT NOT NULL,
+    event_id      TEXT NOT NULL,
+    wake_id       TEXT NOT NULL,
+    task_id       TEXT,
+    sequence      INTEGER,
+    received_at   REAL NOT NULL,
+    PRIMARY KEY (session_id, project_root, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS process_wake_cursors (
+    session_id          TEXT NOT NULL,
+    project_root        TEXT NOT NULL,
+    task_id             TEXT NOT NULL,
+    high_water_sequence INTEGER NOT NULL,
+    PRIMARY KEY (session_id, project_root, task_id)
+);
 
 CREATE TABLE IF NOT EXISTS task_idempotency (
     session_id       TEXT NOT NULL,
@@ -173,6 +233,17 @@ class Store:
             pass
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        receipt_columns = {
+            row["name"] for row in self.db.execute(
+                "PRAGMA table_info(process_wake_receipts)",
+            ).fetchall()
+        }
+        if "task_id" not in receipt_columns:
+            self.db.execute("ALTER TABLE process_wake_receipts ADD COLUMN task_id TEXT")
+        if "sequence" not in receipt_columns:
+            self.db.execute(
+                "ALTER TABLE process_wake_receipts ADD COLUMN sequence INTEGER",
+            )
         # Keep FTS5 synced with the message log
         self.db.execute("""
             CREATE TRIGGER IF NOT EXISTS messages_ai
@@ -853,7 +924,8 @@ class Store:
             raise ValueError("Process task ID must contain 1-64 characters")
         if status not in {
             "queued", "running", "completed", "failed", "timed_out",
-            "cancelled", "orphaned",
+            "cancel_requested", "cancelling", "cancelled", "cancel_failed",
+            "orphaned",
         }:
             raise ValueError("Process task has an invalid status")
         canonical_root = os.path.realpath(os.path.abspath(project_root))
@@ -868,6 +940,182 @@ class Store:
                 "updated_at = excluded.updated_at",
                 (session_id, canonical_root, task_id, status, payload, time.time()),
             )
+
+    def claim_process_task(
+        self,
+        session_id: str,
+        project_root: str,
+        idempotency_key: str,
+        request_hash: str,
+        task: dict[str, Any],
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Persist a queued process before launch, or return its prior handle."""
+        if (
+            not idempotency_key
+            or len(idempotency_key) > 128
+            or not re.fullmatch(r"[0-9a-f]{64}", request_hash)
+        ):
+            raise ValueError("Invalid process-task idempotency claim")
+        if task.get("status") != "queued":
+            raise ValueError("Process-task claims must begin in queued state")
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        payload = json.dumps(task, ensure_ascii=True, sort_keys=True)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self.db.execute(
+                "SELECT request_hash, task_id FROM process_task_idempotency "
+                "WHERE session_id = ? AND project_root = ? AND idempotency_key = ?",
+                (session_id, canonical_root, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                if existing["request_hash"] != request_hash:
+                    raise ValueError(
+                        "Process idempotency key was reused with different arguments"
+                    )
+                row = self.db.execute(
+                    "SELECT payload FROM process_tasks WHERE session_id = ? "
+                    "AND project_root = ? AND task_id = ?",
+                    (session_id, canonical_root, existing["task_id"]),
+                ).fetchone()
+                self.db.rollback()
+                if row is None:
+                    raise ValueError(
+                        "This tool call already launched a process whose record was forgotten; "
+                        "refusing to launch it again"
+                    )
+                return False, json.loads(row["payload"])
+
+            now = time.time()
+            self.db.execute(
+                "INSERT INTO process_task_idempotency "
+                "(session_id, project_root, idempotency_key, request_hash, task_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    session_id, canonical_root, idempotency_key, request_hash,
+                    task["task_id"], now,
+                ),
+            )
+            self.db.execute(
+                "INSERT INTO process_tasks "
+                "(session_id, project_root, task_id, status, payload, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    session_id, canonical_root, task["task_id"], "queued",
+                    payload, now,
+                ),
+            )
+            self.db.commit()
+            return True, dict(task)
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def get_process_task_by_idempotency(
+        self,
+        session_id: str,
+        project_root: str,
+        idempotency_key: str,
+        request_hash: str,
+    ) -> dict[str, Any] | None:
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        row = self.db.execute(
+            "SELECT request_hash, task_id FROM process_task_idempotency "
+            "WHERE session_id = ? AND project_root = ? AND idempotency_key = ?",
+            (session_id, canonical_root, idempotency_key),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["request_hash"] != request_hash:
+            raise ValueError(
+                "Process idempotency key was reused with different arguments"
+            )
+        task = self.get_process_task(session_id, canonical_root, row["task_id"])
+        if task is None:
+            raise ValueError(
+                "This tool call already launched a process whose record was forgotten; "
+                "refusing to launch it again"
+            )
+        return task
+
+    def claim_tool_execution(
+        self,
+        session_id: str,
+        project_root: str,
+        tool_use_id: str,
+        tool_name: str,
+        request_hash: str,
+    ) -> str:
+        if (
+            not session_id
+            or not tool_use_id
+            or not tool_name
+            or not re.fullmatch(r"[0-9a-f]{64}", request_hash)
+        ):
+            raise ValueError("Invalid tool execution journal claim")
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.db.execute(
+                "SELECT tool_name, request_hash, state FROM tool_execution_journal "
+                "WHERE session_id = ? AND project_root = ? AND tool_use_id = ?",
+                (session_id, canonical_root, tool_use_id),
+            ).fetchone()
+            if row is not None:
+                if row["tool_name"] != tool_name or row["request_hash"] != request_hash:
+                    raise ValueError(
+                        "Tool-call ID was reused with different tool arguments"
+                    )
+                self.db.rollback()
+                return str(row["state"])
+            now = time.time()
+            self.db.execute(
+                "INSERT INTO tool_execution_journal "
+                "(session_id, project_root, tool_use_id, tool_name, request_hash, "
+                "state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)",
+                (
+                    session_id, canonical_root, tool_use_id, tool_name,
+                    request_hash, now, now,
+                ),
+            )
+            self.db.commit()
+            return "claimed"
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def finish_tool_execution(
+        self,
+        session_id: str,
+        project_root: str,
+        tool_use_id: str,
+        state: str,
+    ) -> None:
+        if state not in {"completed", "uncertain"}:
+            raise ValueError("Tool execution journal has an invalid terminal state")
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        with self.db:
+            self.db.execute(
+                "UPDATE tool_execution_journal SET state = ?, updated_at = ? "
+                "WHERE session_id = ? AND project_root = ? AND tool_use_id = ? "
+                "AND state = 'running'",
+                (state, time.time(), session_id, canonical_root, tool_use_id),
+            )
+
+    def list_uncertain_tool_executions(
+        self,
+        session_id: str,
+        project_root: str,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        bounded_limit = max(1, min(int(limit), 200))
+        rows = self.db.execute(
+            "SELECT tool_use_id, tool_name, state, created_at, updated_at "
+            "FROM tool_execution_journal WHERE session_id = ? AND project_root = ? "
+            "AND state IN ('running', 'uncertain') ORDER BY updated_at DESC LIMIT ?",
+            (session_id, canonical_root, bounded_limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_process_task(
         self,
@@ -906,6 +1154,29 @@ class Store:
                 (session_id, canonical_root, bounded_limit),
             ).fetchall()
         return [json.loads(row["payload"]) for row in rows]
+
+    def list_descendant_process_tasks(
+        self,
+        parent_session_id: str,
+        project_root: str,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        bounded_limit = max(1, min(int(limit), 500))
+        rows = self.db.execute(
+            "SELECT payload FROM process_tasks WHERE project_root = ? "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (canonical_root, bounded_limit * 10),
+        ).fetchall()
+        descendants = []
+        for row in rows:
+            record = json.loads(row["payload"])
+            chain = record.get("parent_session_chain") or []
+            if parent_session_id in chain:
+                descendants.append(record)
+                if len(descendants) >= bounded_limit:
+                    break
+        return descendants
 
     def delete_process_task(
         self,
@@ -1003,6 +1274,346 @@ class Store:
             (session_id, canonical_root, event_id),
         ).fetchone()
         return row is not None
+
+    def persist_process_wake(
+        self,
+        session_id: str,
+        project_root: str,
+        owner_agent_id: str | None,
+        events: list[dict[str, Any]],
+        prompt_builder: Callable[[list[dict[str, Any]]], str],
+    ) -> dict[str, Any] | None:
+        """Persist a wake prompt/receipt and acknowledge its source events atomically."""
+        if not session_id or not events:
+            raise ValueError("Process wakes require a session and at least one event")
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        event_ids = []
+        event_sequences: dict[str, int | None] = {}
+        for event in events:
+            event_id = event.get("event_id") if isinstance(event, dict) else None
+            if not isinstance(event_id, str) or not event_id or len(event_id) > 160:
+                raise ValueError("Process wake events require stable event IDs")
+            if event.get("session_id") not in (None, session_id):
+                raise ValueError("Process wake event belongs to a different session")
+            if event.get("owner_agent_id") != owner_agent_id:
+                raise ValueError("Process wake event belongs to a different agent")
+            source_session_id = event.get("origin_session_id") or session_id
+            if not isinstance(source_session_id, str) or not source_session_id:
+                raise ValueError("Process wake source session is invalid")
+            event_ids.append(event_id)  # Collect event IDs
+            sequence = event.get("sequence")
+            if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 1:
+                match = re.search(r":(?:output|completion):(\d+)$", event_id)
+                sequence = int(match.group(1)) if match else None
+            event_sequences[event_id] = sequence
+        if len(set(event_ids)) != len(event_ids):
+            raise ValueError("Process wake event IDs must be unique")
+
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            fresh_events = []
+            for event in events:
+                event_id = str(event["event_id"])
+                task_id = str(event.get("task_id", ""))
+                source_session_id = str(event.get("origin_session_id") or session_id)
+                source_owner_agent_id = event.get(
+                    "origin_agent_id", owner_agent_id,
+                )
+                event_type = event.get("type")
+                if event_type not in {"monitor_output", "process_completed"}:
+                    raise ValueError("Unsupported process wake event type")
+                if event_type == "process_completed":
+                    task_row = self.db.execute(
+                        "SELECT payload FROM process_tasks WHERE session_id = ? "
+                        "AND project_root = ? AND task_id = ?",
+                        (source_session_id, canonical_root, task_id),
+                    ).fetchone()
+                    if task_row is None:
+                        continue
+                    task_record = json.loads(task_row["payload"])
+                    if (
+                        task_record.get("owner_agent_id") != source_owner_agent_id
+                        or task_record.get("completion_event_id") != event_id
+                        or task_record.get("completion_suppressed")
+                    ):
+                        continue
+                sequence = event_sequences[event_id]
+                if sequence is not None and task_id:
+                    cursor = self.db.execute(
+                        "SELECT high_water_sequence FROM process_wake_cursors "
+                        "WHERE session_id = ? AND project_root = ? AND task_id = ?",
+                        (session_id, canonical_root, task_id),
+                    ).fetchone()
+                    if cursor is not None and sequence <= int(cursor["high_water_sequence"]):
+                        continue
+                receipt = self.db.execute(
+                    "SELECT 1 FROM process_wake_receipts WHERE session_id = ? "
+                    "AND project_root = ? AND event_id = ?",
+                    (session_id, canonical_root, event_id),
+                ).fetchone()
+                if receipt is None:
+                    fresh_events.append(event)
+            if not fresh_events:
+                self.db.rollback()
+                return None
+
+            fresh_ids = sorted(str(event["event_id"]) for event in fresh_events)
+            wake_id = "wake-" + hashlib.sha256(
+                json.dumps(
+                    [session_id, canonical_root, fresh_ids],
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            prompt = prompt_builder(fresh_events)
+            if not isinstance(prompt, str) or not prompt:
+                raise ValueError("Process wake prompt must be non-empty text")
+            now = time.time()
+            wake_state = self._process_wake_state(
+                session_id, canonical_root, owner_agent_id, now,
+            )
+            self.db.execute(
+                "INSERT INTO process_wake_turns "
+                "(wake_id, session_id, project_root, owner_agent_id, prompt, "
+                "event_ids, state, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    wake_id, session_id, canonical_root, owner_agent_id, prompt,
+                    json.dumps(fresh_ids), wake_state, now, now,
+                ),
+            )
+            for event in fresh_events:
+                event_id = str(event["event_id"])
+                task_id = str(event.get("task_id", ""))
+                self.db.execute(
+                    "INSERT INTO process_wake_receipts "
+                    "(session_id, project_root, event_id, wake_id, task_id, sequence, received_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        session_id, canonical_root, event_id, wake_id,
+                        task_id or None, event_sequences[event_id], now,
+                    ),
+                )
+                if event.get("type") == "monitor_output":
+                    self.db.execute(
+                        "DELETE FROM process_events WHERE session_id = ? "
+                        "AND project_root = ? AND event_id = ?",
+                        (source_session_id, canonical_root, event_id),
+                    )
+                elif event.get("type") == "process_completed" and task_id:
+                    row = self.db.execute(
+                        "SELECT payload FROM process_tasks WHERE session_id = ? "
+                        "AND project_root = ? AND task_id = ?",
+                        (source_session_id, canonical_root, task_id),
+                    ).fetchone()
+                    if row is not None:
+                        record = json.loads(row["payload"])
+                        if (
+                            record.get("owner_agent_id") == source_owner_agent_id
+                            and not record.get("completion_suppressed")
+                        ):
+                            record["completion_acknowledged"] = True
+                            self.db.execute(
+                                "UPDATE process_tasks SET payload = ?, updated_at = ? "
+                                "WHERE session_id = ? AND project_root = ? AND task_id = ?",
+                                (
+                                    json.dumps(record, ensure_ascii=True, sort_keys=True),
+                                    now, source_session_id, canonical_root, task_id,
+                                ),
+                            )
+            task_ids = {
+                str(event.get("task_id", ""))
+                for event in fresh_events
+                if event_sequences[str(event["event_id"])] is not None
+                and event.get("task_id")
+            }
+            for task_id in task_ids:
+                cursor = self.db.execute(
+                    "SELECT high_water_sequence FROM process_wake_cursors "
+                    "WHERE session_id = ? AND project_root = ? AND task_id = ?",
+                    (session_id, canonical_root, task_id),
+                ).fetchone()
+                high_water = int(cursor["high_water_sequence"]) if cursor else 0
+                while self.db.execute(
+                    "SELECT 1 FROM process_wake_receipts WHERE session_id = ? "
+                    "AND project_root = ? AND task_id = ? AND sequence = ?",
+                    (session_id, canonical_root, task_id, high_water + 1),
+                ).fetchone():
+                    high_water += 1
+                if cursor is not None or high_water:
+                    self.db.execute(
+                        "INSERT INTO process_wake_cursors "
+                        "(session_id, project_root, task_id, high_water_sequence) "
+                        "VALUES (?, ?, ?, ?) ON CONFLICT(session_id, project_root, task_id) "
+                        "DO UPDATE SET high_water_sequence = excluded.high_water_sequence",
+                        (session_id, canonical_root, task_id, high_water),
+                    )
+                    self.db.execute(
+                        "DELETE FROM process_wake_receipts WHERE session_id = ? "
+                        "AND project_root = ? AND task_id = ? AND sequence <= ?",
+                        (session_id, canonical_root, task_id, high_water),
+                    )
+            self.db.commit()
+            return {
+                "wake_id": wake_id,
+                "session_id": session_id,
+                "project_root": canonical_root,
+                "owner_agent_id": owner_agent_id,
+                "prompt": prompt,
+                "event_ids": fresh_ids,
+                "state": wake_state,
+                "created_at": now,
+                "updated_at": now,
+            }
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def _process_wake_state(
+        self,
+        session_id: str,
+        project_root: str,
+        owner_agent_id: str | None,
+        now: float,
+    ) -> str:
+        count = self.db.execute(
+            "SELECT COUNT(*) FROM process_wake_turns WHERE session_id = ? "
+            "AND project_root = ? AND owner_agent_id IS ? AND created_at >= ?",
+            (
+                session_id, project_root, owner_agent_id,
+                now - PROCESS_WAKE_WINDOW_SECONDS,
+            ),
+        ).fetchone()[0]
+        return "deferred" if count >= PROCESS_WAKE_MAX_PER_WINDOW else "queued"
+
+    def set_process_wake_state(self, wake_id: str, state: str) -> None:
+        if state not in {
+            "queued", "running", "completed", "interrupted", "deferred",
+            "suppressed", "unclaimed",
+        }:
+            raise ValueError("Process wake has an invalid state")
+        with self.db:
+            self.db.execute(
+                "UPDATE process_wake_turns SET state = ?, updated_at = ? "
+                "WHERE wake_id = ?",
+                (state, time.time(), wake_id),
+            )
+
+    def claim_process_wake(self, wake_id: str) -> bool:
+        with self.db:
+            cursor = self.db.execute(
+                "UPDATE process_wake_turns SET state = 'running', updated_at = ? "
+                "WHERE wake_id = ? AND state = 'queued'",
+                (time.time(), wake_id),
+            )
+        return cursor.rowcount == 1
+
+    def suppress_process_wakes_for_task(
+        self,
+        session_id: str,
+        project_root: str,
+        task_id: str,
+    ) -> int:
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        prefix = task_id + ":"
+        with self.db:
+            rows = self.db.execute(
+                "SELECT wake_id, event_ids FROM process_wake_turns "
+                "WHERE session_id = ? AND project_root = ? "
+                "AND state IN ('queued', 'deferred')",
+                (session_id, canonical_root),
+            ).fetchall()
+            wake_ids = [
+                row["wake_id"]
+                for row in rows
+                if any(
+                    str(event_id).startswith(prefix)
+                    for event_id in json.loads(row["event_ids"])
+                )
+            ]
+            for wake_id in wake_ids:
+                self.db.execute(
+                    "UPDATE process_wake_turns SET state = 'suppressed', updated_at = ? "
+                    "WHERE wake_id = ? AND state IN ('queued', 'deferred')",
+                    (time.time(), wake_id),
+                )
+        return len(wake_ids)
+
+    def interrupt_unfinished_process_wakes(
+        self,
+        session_id: str,
+        project_root: str,
+    ) -> int:
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        with self.db:
+            cursor = self.db.execute(
+                "UPDATE process_wake_turns SET state = 'interrupted', updated_at = ? "
+                "WHERE session_id = ? AND project_root = ? "
+                "AND state IN ('queued', 'running')",
+                (time.time(), session_id, canonical_root),
+            )
+        return cursor.rowcount
+
+    def list_process_wake_turns(
+        self,
+        session_id: str,
+        project_root: str,
+        *,
+        states: tuple[str, ...] = (
+            "queued", "running", "interrupted", "deferred", "unclaimed",
+        ),
+    ) -> list[dict[str, Any]]:
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        if not states:
+            return []
+        placeholders = ",".join("?" for _ in states)
+        rows = self.db.execute(
+            "SELECT * FROM process_wake_turns WHERE session_id = ? "
+            "AND project_root = ? AND state IN (" + placeholders + ") "
+            "ORDER BY created_at",
+            (session_id, canonical_root, *states),
+        ).fetchall()
+        return [
+            {**dict(row), "event_ids": json.loads(row["event_ids"])}
+            for row in rows
+        ]
+
+    def persist_unclaimed_process_wake(
+        self,
+        session_id: str,
+        project_root: str,
+        owner_agent_id: str | None,
+        event: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        wake = self.persist_process_wake(
+            session_id,
+            project_root,
+            owner_agent_id,
+            [event],
+            lambda fresh: (
+                "[Unclaimed process event. No wakeable ancestor was available.]\n"
+                + json.dumps(fresh[0], ensure_ascii=True, sort_keys=True)
+            ),
+        )
+        if wake is None:
+            return None
+        self.set_process_wake_state(wake["wake_id"], "unclaimed")
+        wake["state"] = "unclaimed"
+        return wake
+
+    def get_process_wake_cursor(
+        self,
+        session_id: str,
+        project_root: str,
+        task_id: str,
+    ) -> int:
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        row = self.db.execute(
+            "SELECT high_water_sequence FROM process_wake_cursors WHERE session_id = ? "
+            "AND project_root = ? AND task_id = ?",
+            (session_id, canonical_root, task_id),
+        ).fetchone()
+        return int(row["high_water_sequence"]) if row else 0
 
     def delete_process_events_for_task(
         self,

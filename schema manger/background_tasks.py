@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import signal
 import subprocess
@@ -29,6 +30,27 @@ MAX_MONITOR_EVENT_DELIVERY_BATCH = 20
 MAX_ACTIVE_TASKS = 8
 
 
+def process_tool_idempotency_key(context: Any, operation: str) -> str | None:
+    from tool import current_tool_use_id
+
+    tool_use_id = current_tool_use_id.get() or getattr(context, "tool_use_id", None)
+    tracking = getattr(context, "query_tracking", None) or {}
+    turn_id = tracking.get("chainId")
+    session_id = getattr(context, "session_id", None)
+    if not tool_use_id or not turn_id or not session_id:
+        return None
+    identity = [
+        session_id,
+        getattr(context, "agent_id", None),
+        str(turn_id),
+        str(tool_use_id),
+        operation,
+    ]
+    return hashlib.sha256(
+        json.dumps(identity, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 class BackgroundTaskError(ValueError):
     """A task request cannot be run or controlled in this context."""
 
@@ -43,6 +65,13 @@ class BackgroundTaskManager:
         project_root: str,
         *,
         owner_agent_id: str | None = None,
+        parent_agent_id: str | None = None,
+        parent_session_id: str | None = None,
+        parent_session_chain: list[str] | None = None,
+        owner_chain: list[str] | None = None,
+        task_run_id: str | None = None,
+        creating_turn_id: str | None = None,
+        policy_id: str | None = None,
         on_complete: Callable[[dict[str, Any]], None] | None = None,
         on_monitor_event: Callable[[dict[str, Any]], None] | None = None,
         max_active: int = MAX_ACTIVE_TASKS,
@@ -55,6 +84,13 @@ class BackgroundTaskManager:
         self.session_id = session_id
         self.project_root = os.path.realpath(os.path.abspath(project_root))
         self.owner_agent_id = owner_agent_id
+        self.parent_agent_id = parent_agent_id
+        self.parent_session_id = parent_session_id
+        self.parent_session_chain = list(parent_session_chain or [])
+        self.owner_chain = list(owner_chain or [])
+        self.task_run_id = task_run_id
+        self.creating_turn_id = creating_turn_id
+        self.policy_id = policy_id
         self.on_complete = on_complete
         self.on_monitor_event = on_monitor_event
         self.max_active = max_active
@@ -68,6 +104,9 @@ class BackgroundTaskManager:
         self._output_event_stats: dict[str, list[float | int]] = {}
         self._pending_output_reservations: dict[str, int] = {}
         self._cancel_requested: set[str] = set()
+        self._cancel_causes: dict[str, str] = {}
+        self._cancel_locks: dict[str, asyncio.Lock] = {}
+        self._remote_task_callbacks: dict[str, dict[str, Any]] = {}
         self._monitor_event_cursor = 0
         self._monitor_event_page: set[str] = set()
         self._closed = False
@@ -83,10 +122,14 @@ class BackgroundTaskManager:
             if not task_id:
                 continue
             loaded = dict(record)
-            if loaded.get("status") in {"queued", "running"}:
+            if loaded.get("status") in {
+                "queued", "running", "cancel_requested", "cancelling",
+                "cancel_failed",
+            }:
                 loaded.update(
                     status="orphaned",
                     error="Process ownership could not be verified after restart.",
+                    terminal_cause="crash",
                     ended_at=time.time(),
                 )
                 self.store.save_process_task(
@@ -123,6 +166,18 @@ class BackgroundTaskManager:
         self._records[record["task_id"]] = record
         self.store.save_process_task(
             self.session_id, self.project_root, record,
+        )
+
+    @staticmethod
+    def _set_completion_identity(record: dict[str, Any]) -> None:
+        sequence = max(
+            int(record.get("event_sequence", 0)),
+            int(record.get("output_event_sequence", 0)),
+        ) + 1
+        record["event_sequence"] = sequence
+        record["completion_sequence"] = sequence
+        record["completion_event_id"] = (
+            f"{record['task_id']}:completion:{sequence}"
         )
 
     def _deliver_monitor_event(self, event: dict[str, Any]) -> bool:
@@ -170,7 +225,10 @@ class BackgroundTaskManager:
     def _session_output_bytes(self) -> int:
         total = sum(self._pending_output_reservations.values())
         for record in self._records.values():
-            if record.get("status") in {"queued", "running"}:
+            if record.get("status") in {
+                "queued", "running", "cancel_requested", "cancelling",
+                "cancel_failed",
+            }:
                 total += int(record.get("output_limit", self.max_output_bytes))
                 continue
             try:
@@ -227,10 +285,12 @@ class BackgroundTaskManager:
     def _public_record(record: dict[str, Any]) -> dict[str, Any]:
         fields = (
             "task_id", "type", "status", "description", "owner_agent_id",
+            "parent_agent_id", "owner_chain", "creating_turn_id", "policy_id",
+            "parent_session_id", "parent_session_chain", "task_run_id",
             "pid", "started_at", "ended_at", "deadline", "exit_code",
             "error", "output_file", "output_bytes", "output_truncated",
             "completion_event_id", "completion_delivered",
-            "completion_acknowledged",
+            "completion_acknowledged", "terminal_cause",
         )
         return {key: record.get(key) for key in fields}
 
@@ -245,6 +305,8 @@ class BackgroundTaskManager:
         on_output: Callable[[dict[str, Any]], None] | None = None,
         background_visible: bool = True,
         notify_completion: bool = True,
+        idempotency_key: str | None = None,
+        policy_id: str | None = None,
     ) -> dict[str, Any]:
         if self._closed:
             raise BackgroundTaskError("This task manager is shutting down")
@@ -259,28 +321,126 @@ class BackgroundTaskManager:
             raise BackgroundTaskError(
                 f"Background timeout must be between 1 and {timeout_limit} ms",
             )
+        if owner_agent_id is None:
+            owner_agent_id = self.owner_agent_id
+        request_hash = hashlib.sha256(json.dumps(
+            [
+                task_type, command, timeout, description, owner_agent_id,
+                background_visible, notify_completion, policy_id or self.policy_id,
+            ],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        if idempotency_key:
+            find_process = getattr(self.store, "get_process_task_by_idempotency", None)
+            if callable(find_process):
+                try:
+                    existing = find_process(
+                        self.session_id, self.project_root,
+                        idempotency_key, request_hash,
+                    )
+                except ValueError as error:
+                    raise BackgroundTaskError(str(error)) from error
+                if existing is not None:
+                    self._records[existing["task_id"]] = existing
+                    return self._public_record(existing)
         active_count = sum(
-            record.get("status") in {"queued", "running"}
+            record.get("status") in {
+                "queued", "running", "cancel_requested", "cancelling",
+                "cancel_failed",
+            }
             for record in self._records.values()
         )
         if active_count >= self.max_active:
             raise BackgroundTaskError(
                 f"This session already has {self.max_active} active background tasks",
             )
-        if owner_agent_id is None:
-            owner_agent_id = self.owner_agent_id
-
         task_id = generate_task_id(task_type)
         output_limit = self._reserve_output(task_id)
         output_file = os.path.join(self._output_directory(), f"{task_id}.log")
+        started = time.time()
+        timeout_seconds = timeout / 1000
+        owner = owner_agent_id
+        record: dict[str, Any] = {
+            "schema_version": "1.0",
+            "task_id": task_id,
+            "type": task_type,
+            "session_id": self.session_id,
+            "project_root": self.project_root,
+            "status": "queued",
+            "description": (description or "Background shell command").strip()[:300],
+            "owner_agent_id": owner,
+            "parent_agent_id": self.parent_agent_id,
+            "parent_session_id": self.parent_session_id,
+            "parent_session_chain": self.parent_session_chain,
+            "owner_chain": self.owner_chain,
+            "task_run_id": self.task_run_id,
+            "creating_turn_id": self.creating_turn_id,
+            "policy_id": policy_id or self.policy_id,
+            "idempotency_key": idempotency_key,
+            "pid": None,
+            "process_started_at": None,
+            "started_at": started,
+            "ended_at": None,
+            "deadline": None,
+            "exit_code": None,
+            "error": None,
+            "output_file": output_file,
+            "output_limit": output_limit,
+            "output_bytes": 0,
+            "output_truncated": False,
+            "event_sequence": 0,
+            "output_event_sequence": 0,
+            "completion_event_id": f"{task_id}:completed",
+            "completion_delivered": False,
+            "completion_acknowledged": False,
+            "completion_suppressed": False,
+            "terminal_cause": None,
+            "background_visible": background_visible,
+            "notify_completion": notify_completion,
+        }
+        if idempotency_key:
+            claim_process = getattr(self.store, "claim_process_task", None)
+            if not callable(claim_process):
+                self._pending_output_reservations.pop(task_id, None)
+                raise BackgroundTaskError(
+                    "Idempotent process starts require a persistent Store claim API",
+                )
+            try:
+                claimed, existing = claim_process(
+                    self.session_id,
+                    self.project_root,
+                    idempotency_key,
+                    request_hash,
+                    record,
+                )
+            except Exception:
+                self._pending_output_reservations.pop(task_id, None)
+                raise
+            if not claimed:
+                self._pending_output_reservations.pop(task_id, None)
+                if existing is None:
+                    raise BackgroundTaskError("Existing idempotent process record is unavailable")
+                self._records[existing["task_id"]] = existing
+                return self._public_record(existing)
+            self._records[task_id] = record
+        else:
+            self._save(record)
+
         try:
             output_fd = os.open(output_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(output_fd)
-        except OSError:
+        except OSError as error:
+            record.update(
+                status="failed",
+                ended_at=time.time(),
+                error=f"Could not create background output file: {type(error).__name__}.",
+                terminal_cause="crash",
+            )
+            self._save(record)
             self._pending_output_reservations.pop(task_id, None)
-            raise
-        started = time.time()
-        timeout_seconds = timeout / 1000
+            raise BackgroundTaskError("Could not create background output file") from error
+
         process_options: dict[str, Any] = {}
         if os.name == "nt":
             process_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -295,39 +455,25 @@ class BackgroundTaskManager:
             )
         except (OSError, RuntimeError, ValueError) as error:
             self._pending_output_reservations.pop(task_id, None)
+            record.update(
+                status="failed",
+                ended_at=time.time(),
+                error=f"Could not start background command: {type(error).__name__}.",
+                terminal_cause="crash",
+            )
+            self._save(record)
             try:
                 os.unlink(output_file)
             except OSError:
                 pass
             raise BackgroundTaskError(f"Could not start background command: {error}") from error
 
-        record: dict[str, Any] = {
-            "schema_version": "1.0",
-            "task_id": task_id,
-            "type": task_type,
-            "project_root": self.project_root,
-            "status": "running",
-            "description": (description or "Background shell command").strip()[:300],
-            "owner_agent_id": owner_agent_id,
-            "pid": process.pid,
-            "process_started_at": started,
-            "started_at": started,
-            "ended_at": None,
-            "deadline": started + timeout_seconds,
-            "exit_code": None,
-            "error": None,
-            "output_file": output_file,
-            "output_limit": output_limit,
-            "output_bytes": 0,
-            "output_truncated": False,
-            "output_event_sequence": 0,
-            "completion_event_id": f"{task_id}:completed",
-            "completion_delivered": False,
-            "completion_acknowledged": False,
-            "completion_suppressed": False,
-            "background_visible": background_visible,
-            "notify_completion": notify_completion,
-        }
+        record.update(
+            status="running",
+            pid=process.pid,
+            process_started_at=time.time(),
+            deadline=time.time() + timeout_seconds,
+        )
         try:
             self._save(record)
         except Exception:
@@ -361,6 +507,7 @@ class BackgroundTaskManager:
         description: str | None = None,
         owner_agent_id: str | None = None,
         on_output: Callable[[dict[str, Any]], None] | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         if self._closed:
             raise BackgroundTaskError("This task manager is shutting down")
@@ -369,43 +516,68 @@ class BackgroundTaskManager:
             raise BackgroundTaskError(
                 f"Monitor timeout must be between 1 and {MAX_MONITOR_TIMEOUT_MS} ms",
             )
+        owner = self.owner_agent_id if owner_agent_id is None else owner_agent_id
+        request_hash = hashlib.sha256(json.dumps(
+            ["monitor_websocket", url, timeout_ms, description, owner],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        if idempotency_key:
+            find_process = getattr(self.store, "get_process_task_by_idempotency", None)
+            if callable(find_process):
+                try:
+                    existing = find_process(
+                        self.session_id, self.project_root,
+                        idempotency_key, request_hash,
+                    )
+                except ValueError as error:
+                    raise BackgroundTaskError(str(error)) from error
+                if existing is not None:
+                    self._records[existing["task_id"]] = existing
+                    return self._public_record(existing)
         if sum(
-            record.get("status") in {"queued", "running"}
+            record.get("status") in {
+                "queued", "running", "cancel_requested", "cancelling",
+                "cancel_failed",
+            }
             for record in self._records.values()
         ) >= self.max_active:
             raise BackgroundTaskError(
                 f"This session already has {self.max_active} active background tasks",
             )
-        owner = self.owner_agent_id if owner_agent_id is None else owner_agent_id
         task_id = generate_task_id("monitor")
         output_limit = self._reserve_output(task_id)
         output_file = os.path.join(self._output_directory(), f"{task_id}.log")
-        try:
-            output_fd = os.open(output_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(output_fd)
-        except OSError:
-            self._pending_output_reservations.pop(task_id, None)
-            raise
         started = time.time()
         record: dict[str, Any] = {
             "schema_version": "1.0",
             "task_id": task_id,
             "type": "monitor",
+            "session_id": self.session_id,
             "project_root": self.project_root,
-            "status": "running",
+            "status": "queued",
             "description": (description or "WebSocket monitor").strip()[:300],
             "owner_agent_id": owner,
+            "parent_agent_id": self.parent_agent_id,
+            "parent_session_id": self.parent_session_id,
+            "parent_session_chain": self.parent_session_chain,
+            "owner_chain": self.owner_chain,
+            "task_run_id": self.task_run_id,
+            "creating_turn_id": self.creating_turn_id,
+            "idempotency_key": idempotency_key,
+            "policy_id": self.policy_id,
             "pid": None,
-            "process_started_at": started,
+            "process_started_at": None,
             "started_at": started,
             "ended_at": None,
-            "deadline": started + timeout_ms / 1000,
+            "deadline": None,
             "exit_code": None,
             "error": None,
             "output_file": output_file,
             "output_limit": output_limit,
             "output_bytes": 0,
             "output_truncated": False,
+            "event_sequence": 0,
             "output_event_sequence": 0,
             "background_visible": True,
             "notify_completion": True,
@@ -413,17 +585,55 @@ class BackgroundTaskManager:
             "completion_delivered": False,
             "completion_acknowledged": False,
             "completion_suppressed": False,
+            "terminal_cause": None,
         }
-        try:
-            self._save(record)
-        except Exception:
-            self._pending_output_reservations.pop(task_id, None)
+        if idempotency_key:
+            claim_process = getattr(self.store, "claim_process_task", None)
+            if not callable(claim_process):
+                self._pending_output_reservations.pop(task_id, None)
+                raise BackgroundTaskError(
+                    "Idempotent process starts require a persistent Store claim API",
+                )
             try:
-                os.unlink(output_file)
-            except OSError:
-                pass
-            raise
+                claimed, existing = claim_process(
+                    self.session_id,
+                    self.project_root,
+                    idempotency_key,
+                    request_hash,
+                    record,
+                )
+            except Exception:
+                self._pending_output_reservations.pop(task_id, None)
+                raise
+            if not claimed:
+                self._pending_output_reservations.pop(task_id, None)
+                if existing is None:
+                    raise BackgroundTaskError("Existing idempotent monitor record is unavailable")
+                self._records[existing["task_id"]] = existing
+                return self._public_record(existing)
+            self._records[task_id] = record
+        else:
+            self._save(record)
+        try:
+            output_fd = os.open(output_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(output_fd)
+        except OSError as error:
+            record.update(
+                status="failed",
+                ended_at=time.time(),
+                error=f"Could not create monitor output file: {type(error).__name__}.",
+                terminal_cause="crash",
+            )
+            self._save(record)
+            self._pending_output_reservations.pop(task_id, None)
+            raise BackgroundTaskError("Could not create monitor output file") from error
         self._pending_output_reservations.pop(task_id, None)
+        record.update(
+            status="running",
+            process_started_at=time.time(),
+            deadline=time.time() + timeout_ms / 1000,
+        )
+        self._save(record)
         self._monitor_stops[task_id] = asyncio.Event()
         if on_output is not None:
             self._output_callbacks[task_id] = on_output
@@ -433,6 +643,164 @@ class BackgroundTaskManager:
                 task_id, url, resolved_host, port, hostname, timeout_ms / 1000,
             ),
             name=f"background-monitor-{task_id}",
+        )
+        return self._public_record(record)
+
+    async def start_remote_mcp_task(
+        self,
+        *,
+        server_name: str,
+        remote_tool_name: str,
+        description: str,
+        timeout_ms: int,
+        owner_agent_id: str | None,
+        idempotency_key: str,
+        request_hash: str,
+        start_task: Callable[[], Any],
+        poll_task: Callable[[str], Any],
+        fetch_result: Callable[[str], Any],
+        cancel_task: Callable[[str], Any],
+        result_to_text: Callable[[Any], str],
+        release_task: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        if self._closed:
+            raise BackgroundTaskError("This task manager is shutting down")
+        if not 1 <= timeout_ms <= MAX_TASK_TIMEOUT_MS:
+            raise BackgroundTaskError(
+                f"Remote MCP task timeout must be between 1 and {MAX_TASK_TIMEOUT_MS} ms",
+            )
+        owner = self.owner_agent_id if owner_agent_id is None else owner_agent_id
+        find_process = getattr(self.store, "get_process_task_by_idempotency", None)
+        if callable(find_process):
+            try:
+                existing = find_process(
+                    self.session_id, self.project_root,
+                    idempotency_key, request_hash,
+                )
+            except ValueError as error:
+                raise BackgroundTaskError(str(error)) from error
+            if existing is not None:
+                self._records[existing["task_id"]] = existing
+                return self._public_record(existing)
+        active_count = sum(
+            record.get("status") in {
+                "queued", "running", "cancel_requested", "cancelling",
+                "cancel_failed",
+            }
+            for record in self._records.values()
+        )
+        if active_count >= self.max_active:
+            raise BackgroundTaskError(
+                f"This session already has {self.max_active} active background tasks",
+            )
+
+        task_id = generate_task_id("mcp")
+        output_limit = self._reserve_output(task_id)
+        output_file = os.path.join(self._output_directory(), f"{task_id}.log")
+        record: dict[str, Any] = {
+            "schema_version": "1.0",
+            "task_id": task_id,
+            "type": "remote_mcp",
+            "session_id": self.session_id,
+            "project_root": self.project_root,
+            "status": "queued",
+            "description": description[:300],
+            "owner_agent_id": owner,
+            "parent_agent_id": self.parent_agent_id,
+            "parent_session_id": self.parent_session_id,
+            "parent_session_chain": self.parent_session_chain,
+            "owner_chain": self.owner_chain,
+            "task_run_id": self.task_run_id,
+            "creating_turn_id": self.creating_turn_id,
+            "policy_id": self.policy_id,
+            "idempotency_key": idempotency_key,
+            "server_name": server_name,
+            "remote_tool_name": remote_tool_name,
+            "remote_task_id": None,
+            "remote_status": None,
+            "remote_ttl": None,
+            "remote_poll_interval_ms": None,
+            "pid": None,
+            "started_at": time.time(),
+            "ended_at": None,
+            "deadline": None,
+            "exit_code": None,
+            "error": None,
+            "output_file": output_file,
+            "output_limit": output_limit,
+            "output_bytes": 0,
+            "output_truncated": False,
+            "event_sequence": 0,
+            "output_event_sequence": 0,
+            "completion_event_id": f"{task_id}:completion:1",
+            "completion_sequence": 1,
+            "completion_delivered": False,
+            "completion_acknowledged": False,
+            "completion_suppressed": False,
+            "terminal_cause": None,
+            "background_visible": True,
+            "notify_completion": True,
+        }
+        claim_process = getattr(self.store, "claim_process_task", None)
+        if not callable(claim_process):
+            self._pending_output_reservations.pop(task_id, None)
+            raise BackgroundTaskError("Remote MCP tasks require persistent process claims")
+        try:
+            claimed, existing = claim_process(
+                self.session_id, self.project_root, idempotency_key,
+                request_hash, record,
+            )
+        except Exception:
+            self._pending_output_reservations.pop(task_id, None)
+            raise
+        if not claimed:
+            self._pending_output_reservations.pop(task_id, None)
+            if existing is None:
+                raise BackgroundTaskError("Existing remote MCP task record is unavailable")
+            self._records[existing["task_id"]] = existing
+            return self._public_record(existing)
+        self._records[task_id] = record
+        try:
+            output_fd = os.open(output_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(output_fd)
+            remote_task = await start_task()
+            remote_task_id = str(getattr(remote_task, "taskId", ""))
+            if not remote_task_id:
+                raise BackgroundTaskError("MCP server returned a task without an ID")
+        except Exception as error:
+            record.update(
+                status="failed",
+                ended_at=time.time(),
+                error=f"Could not start remote MCP task: {type(error).__name__}.",
+                terminal_cause="crash",
+            )
+            self._save(record)
+            self._pending_output_reservations.pop(task_id, None)
+            try:
+                os.unlink(output_file)
+            except OSError:
+                pass
+            raise BackgroundTaskError("Could not start remote MCP task") from error
+        self._pending_output_reservations.pop(task_id, None)
+        record.update(
+            status="running",
+            remote_task_id=remote_task_id,
+            remote_status=str(getattr(remote_task, "status", "working")),
+            remote_ttl=getattr(remote_task, "ttl", None),
+            remote_poll_interval_ms=getattr(remote_task, "pollInterval", None),
+            deadline=time.time() + timeout_ms / 1000,
+        )
+        self._save(record)
+        self._remote_task_callbacks[task_id] = {
+            "poll": poll_task,
+            "fetch": fetch_result,
+            "cancel": cancel_task,
+            "result_to_text": result_to_text,
+            "release": release_task,
+        }
+        self._watchers[task_id] = asyncio.create_task(
+            self._watch_remote_mcp_task(task_id),
+            name=f"background-mcp-task-{task_id}",
         )
         return self._public_record(record)
 
@@ -513,11 +881,26 @@ class BackgroundTaskManager:
             error = type(exception).__name__
         finally:
             cancelled = status == "cancelled" or task_id in self._cancel_requested
+            terminal_cause = (
+                self._cancel_causes.get(task_id)
+                or ("user_stop" if cancelled else None)
+            )
+            if not cancelled:
+                if status == "timed_out":
+                    terminal_cause = "timeout"
+                elif error and any(token in error.lower() for token in ("limit", "size")):
+                    terminal_cause = "limit"
+                elif status == "failed":
+                    terminal_cause = "crash"
+                else:
+                    terminal_cause = "natural_exit"
+            self._set_completion_identity(record)
             record.update(
                 status="cancelled" if cancelled else status,
                 ended_at=time.time(),
                 error=None if cancelled else error,
                 completion_suppressed=cancelled or self._closed,
+                terminal_cause=terminal_cause or "owner_ended",
             )
             self._save(record)
             self._monitor_stops.pop(task_id, None)
@@ -525,6 +908,90 @@ class BackgroundTaskManager:
             self._output_callbacks.pop(task_id, None)
             self._output_event_stats.pop(task_id, None)
             self._cancel_requested.discard(task_id)
+            self._cancel_causes.pop(task_id, None)
+            if not record["completion_suppressed"]:
+                self._notify_completion(record)
+
+    async def _watch_remote_mcp_task(self, task_id: str) -> None:
+        record = self._records[task_id]
+        callbacks = self._remote_task_callbacks[task_id]
+        status = "failed"
+        error = None
+        terminal_cause = "crash"
+        try:
+            while True:
+                if time.time() >= float(record["deadline"]):
+                    status = "timed_out"
+                    error = "Remote MCP task exceeded its local time limit."
+                    terminal_cause = "timeout"
+                    try:
+                        await callbacks["cancel"](record["remote_task_id"])
+                    except Exception:
+                        pass
+                    break
+                remote = await callbacks["poll"](record["remote_task_id"])
+                remote_status = str(getattr(remote, "status", "unknown"))
+                record["remote_status"] = remote_status
+                self._save(record)
+                if remote_status in {"completed", "failed", "cancelled"}:
+                    if remote_status == "completed":
+                        result = await callbacks["fetch"](record["remote_task_id"])
+                        output = str(callbacks["result_to_text"](result))
+                        encoded = output.encode("utf-8", errors="replace")
+                        output_limit = int(record.get("output_limit", self.max_output_bytes))
+                        if len(encoded) > output_limit:
+                            encoded = encoded[:output_limit]
+                            record["output_truncated"] = True
+                        with open(record["output_file"], "wb") as target:
+                            target.write(encoded)
+                        record["output_bytes"] = len(encoded)
+                        status = "failed" if bool(getattr(result, "isError", False)) else "completed"
+                        terminal_cause = "crash" if status == "failed" else "natural_exit"
+                        error = "MCP task returned an error result." if status == "failed" else None
+                    elif remote_status == "cancelled":
+                        status = "cancelled"
+                        terminal_cause = self._cancel_causes.get(task_id, "user_stop")
+                    else:
+                        status = "failed"
+                        terminal_cause = "crash"
+                        error = "Remote MCP task failed."
+                    break
+                poll_ms = getattr(remote, "pollInterval", None)
+                interval = 1.0 if not isinstance(poll_ms, int) else poll_ms / 1000
+                await asyncio.sleep(max(0.25, min(interval, 30)))
+        except asyncio.CancelledError:
+            status = "cancelled"
+            terminal_cause = self._cancel_causes.get(task_id, "user_stop")
+            error = None
+        except Exception as exception:
+            status = "failed"
+            terminal_cause = "crash"
+            error = f"Remote MCP task polling failed: {type(exception).__name__}."
+        finally:
+            cancelled = task_id in self._cancel_requested
+            if cancelled and status not in {"cancelled", "cancel_failed"}:
+                status = "cancel_failed"
+                terminal_cause = self._cancel_causes.get(task_id, "user_stop")
+                error = "Remote MCP server did not confirm cancellation."
+            self._set_completion_identity(record)
+            record.update(
+                status=status,
+                ended_at=time.time(),
+                error=error,
+                terminal_cause=terminal_cause,
+                completion_suppressed=cancelled or self._closed or status == "cancel_failed",
+            )
+            self._save(record)
+            self._watchers.pop(task_id, None)
+            self._remote_task_callbacks.pop(task_id, None)
+            release = callbacks.get("release")
+            if callable(release):
+                try:
+                    release(str(record.get("remote_task_id", "")))
+                except Exception:
+                    pass
+            self._cancel_requested.discard(task_id)
+            self._cancel_causes.pop(task_id, None)
             if not record["completion_suppressed"]:
                 self._notify_completion(record)
 
@@ -585,6 +1052,17 @@ class BackgroundTaskManager:
             status, error = "completed", None
         else:
             status, error = "failed", f"Process exited with code {process.returncode}."
+        terminal_cause = self._cancel_causes.get(task_id)
+        if terminal_cause is None:
+            if cancelled:
+                terminal_cause = "user_stop"
+            elif timed_out:
+                terminal_cause = "timeout"
+            elif overflow.is_set():
+                terminal_cause = "limit"
+            else:
+                terminal_cause = "natural_exit"
+        self._set_completion_identity(record)
 
         record.update(
             status=status,
@@ -592,9 +1070,11 @@ class BackgroundTaskManager:
             exit_code=process.returncode,
             error=error,
             completion_suppressed=cancelled or self._closed,
+            terminal_cause=terminal_cause,
         )
         self._save(record)
         self._cancel_requested.discard(task_id)
+        self._cancel_causes.pop(task_id, None)
         if not record["completion_suppressed"]:
             event = {
                 "event_id": record["completion_event_id"],
@@ -602,6 +1082,13 @@ class BackgroundTaskManager:
                 "session_id": self.session_id,
                 "task_id": task_id,
                 "owner_agent_id": record.get("owner_agent_id"),
+                "parent_agent_id": record.get("parent_agent_id"),
+                "parent_session_id": record.get("parent_session_id"),
+                "parent_session_chain": record.get("parent_session_chain", []),
+                "owner_chain": record.get("owner_chain", []),
+                "task_run_id": record.get("task_run_id"),
+                "creating_turn_id": record.get("creating_turn_id"),
+                "policy_id": record.get("policy_id"),
                 "status": status,
                 "exit_code": process.returncode,
                 "output_file": record["output_file"],
@@ -629,11 +1116,19 @@ class BackgroundTaskManager:
                 "session_id": self.session_id,
                 "task_id": record.get("task_id"),
                 "owner_agent_id": record.get("owner_agent_id"),
+                "parent_agent_id": record.get("parent_agent_id"),
+                "parent_session_id": record.get("parent_session_id"),
+                "parent_session_chain": record.get("parent_session_chain", []),
+                "owner_chain": record.get("owner_chain", []),
+                "task_run_id": record.get("task_run_id"),
+                "creating_turn_id": record.get("creating_turn_id"),
+                "policy_id": record.get("policy_id"),
                 "status": record.get("status"),
                 "exit_code": record.get("exit_code"),
                 "output_file": record.get("output_file"),
                 "output_bytes": record.get("output_bytes", 0),
                 "output_truncated": record.get("output_truncated", False),
+                "sequence": record.get("completion_sequence"),
                 "untrusted": True,
             }
         try:
@@ -658,7 +1153,10 @@ class BackgroundTaskManager:
         record["notify_completion"] = True
         self._save(record)
         if (
-            record.get("status") not in {"queued", "running"}
+            record.get("status") not in {
+                "queued", "running", "cancel_requested", "cancelling",
+                "cancel_failed",
+            }
             and not record.get("completion_acknowledged")
         ):
             self._notify_completion(record)
@@ -677,7 +1175,10 @@ class BackgroundTaskManager:
         owner = self.owner_agent_id if owner_agent_id is None else owner_agent_id
         if record.get("owner_agent_id") != owner:
             raise BackgroundTaskError("This task is owned by a different agent")
-        if record.get("status") in {"queued", "running"}:
+        if record.get("status") in {
+            "queued", "running", "cancel_requested", "cancelling",
+            "cancel_failed",
+        }:
             raise BackgroundTaskError("Cannot forget a running background task")
         self.store.delete_process_task(
             self.session_id, self.project_root, task_id,
@@ -758,14 +1259,26 @@ class BackgroundTaskManager:
             stats[2] = int(stats[2]) + 1
             return
         stats[1] = int(stats[1]) + 1
-        sequence = int(record.get("output_event_sequence", 0)) + 1
+        sequence = max(
+            int(record.get("event_sequence", 0)),
+            int(record.get("output_event_sequence", 0)),
+        ) + 1
+        record["event_sequence"] = sequence
         record["output_event_sequence"] = sequence
         event = {
             "event_id": f"{task_id}:output:{sequence}",
             "type": "monitor_output",
             "session_id": self.session_id,
             "task_id": task_id,
+            "sequence": sequence,
             "owner_agent_id": record.get("owner_agent_id"),
+            "parent_agent_id": record.get("parent_agent_id"),
+            "parent_session_id": record.get("parent_session_id"),
+            "parent_session_chain": record.get("parent_session_chain", []),
+            "owner_chain": record.get("owner_chain", []),
+            "task_run_id": record.get("task_run_id"),
+            "creating_turn_id": record.get("creating_turn_id"),
+            "policy_id": record.get("policy_id"),
             "message": raw_line.decode("utf-8", errors="replace"),
             "truncated": truncated,
             "dropped_before": int(stats[2]),
@@ -838,6 +1351,14 @@ class BackgroundTaskManager:
         records = list(self._records.values())
         if not include_children:
             records = [record for record in records if record.get("owner_agent_id") == owner]
+        else:
+            list_descendants = getattr(self.store, "list_descendant_process_tasks", None)
+            if callable(list_descendants):
+                for record in list_descendants(
+                    self.session_id, self.project_root, limit=max(1, min(limit, 100)),
+                ):
+                    self._records.setdefault(record["task_id"], record)
+                    records.append(record)
         records = [
             record for record in records
             if record.get("background_visible", True)
@@ -852,38 +1373,129 @@ class BackgroundTaskManager:
         owner = self.owner_agent_id if owner_agent_id is None else owner_agent_id
         if record.get("owner_agent_id") != owner:
             raise BackgroundTaskError("This task is owned by a different agent")
-        if record.get("status") not in {"queued", "running"}:
+        if record.get("status") not in {
+            "queued", "running", "cancel_requested", "cancelling",
+            "cancel_failed",
+        }:
             return self._public_record(record)
-        watcher = self._watchers.get(task_id)
-        process = self._processes.get(task_id)
-        self._cancel_requested.add(task_id)
-        monitor_stop = self._monitor_stops.get(task_id)
-        if monitor_stop is not None:
-            monitor_stop.set()
-        elif process is not None:
-            await self._terminate(process)
-        if watcher is not None:
-            await asyncio.shield(watcher)
-        if record.get("type") == "monitor":
-            deleted_event_ids = self.store.delete_process_events_for_task(
-                self.session_id, self.project_root, task_id,
-            )
-            self._monitor_event_page.difference_update(deleted_event_ids)
-            if not self._monitor_event_page:
-                self._replay_monitor_events()
-        return self._public_record(record)
+        lock = self._cancel_locks.setdefault(task_id, asyncio.Lock())
+        async with lock:
+            if record.get("status") not in {
+                "queued", "running", "cancel_requested", "cancelling",
+                "cancel_failed",
+            }:
+                return self._public_record(record)
+            watcher = self._watchers.get(task_id)
+            process = self._processes.get(task_id)
+            self._cancel_requested.add(task_id)
+            self._cancel_causes[task_id] = "user_stop"
+            record.update(status="cancel_requested", terminal_cause="user_stop")
+            self._save(record)
+            record["status"] = "cancelling"
+            self._save(record)
+            try:
+                monitor_stop = self._monitor_stops.get(task_id)
+                remote = self._remote_task_callbacks.get(task_id)
+                if remote is not None:
+                    result = await remote["cancel"](record["remote_task_id"])
+                    remote_status = str(getattr(result, "status", "unknown"))
+                    record["remote_status"] = remote_status
+                    if remote_status != "cancelled":
+                        record.update(
+                            status="cancel_failed",
+                            error="Remote MCP server did not confirm cancellation.",
+                            terminal_cause="user_stop",
+                            completion_suppressed=True,
+                        )
+                        self._save(record)
+                        return self._public_record(record)
+                    if watcher is not None:
+                        watcher.cancel()
+                        await asyncio.gather(watcher, return_exceptions=True)
+                elif monitor_stop is not None:
+                    monitor_stop.set()
+                elif process is not None:
+                    await self._terminate(process)
+                if watcher is not None:
+                    await asyncio.shield(watcher)
+            except Exception as error:
+                record.update(
+                    status="cancel_failed",
+                    error=f"Cancellation failed: {type(error).__name__}.",
+                    terminal_cause="user_stop",
+                )
+                self._save(record)
+                self._cancel_requested.discard(task_id)
+                self._cancel_causes.pop(task_id, None)
+                return self._public_record(record)
+            if record.get("type") == "monitor":
+                deleted_event_ids = self.store.delete_process_events_for_task(
+                    self.session_id, self.project_root, task_id,
+                )
+                suppress_wakes = getattr(
+                    self.store, "suppress_process_wakes_for_task", None,
+                )
+                if callable(suppress_wakes):
+                    suppress_wakes(
+                        self.session_id, self.project_root, task_id,
+                    )
+                self._monitor_event_page.difference_update(deleted_event_ids)
+                if not self._monitor_event_page:
+                    self._replay_monitor_events()
+            return self._public_record(record)
 
     async def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        for stop_event in self._monitor_stops.values():
+        for task_id, stop_event in self._monitor_stops.items():
+            self._cancel_requested.add(task_id)
+            self._cancel_causes[task_id] = "owner_ended"
+            record = self._records.get(task_id)
+            if record is not None:
+                record.update(status="cancelling", terminal_cause="owner_ended")
+                self._save(record)
             stop_event.set()
         for task_id, process in list(self._processes.items()):
             self._cancel_requested.add(task_id)
+            self._cancel_causes[task_id] = "owner_ended"
+            record = self._records.get(task_id)
+            if record is not None:
+                record.update(status="cancelling", terminal_cause="owner_ended")
+                self._save(record)
             await self._terminate(process)
         if self._watchers:
             await asyncio.gather(*list(self._watchers.values()), return_exceptions=True)
+
+
+def route_process_event_to_context(
+    context: Any,
+    event: dict[str, Any],
+) -> dict[str, Any] | None:
+    recipient_session = getattr(context, "session_id", None)
+    recipient_agent = getattr(context, "agent_id", None)
+    origin_session = str(event.get("session_id") or "")
+    origin_agent = event.get("owner_agent_id")
+    if not recipient_session or not origin_session:
+        return None
+    ancestry = event.get("parent_session_chain") or []
+    is_owner = (
+        origin_session == recipient_session
+        and origin_agent == recipient_agent
+    )
+    is_ancestor = (
+        origin_session != recipient_session
+        and recipient_session in ancestry
+    )
+    if not is_owner and not is_ancestor:
+        return None
+    return {
+        **event,
+        "origin_session_id": origin_session,
+        "origin_agent_id": origin_agent,
+        "session_id": recipient_session,
+        "owner_agent_id": recipient_agent,
+    }
 
 
 def get_background_task_manager(context: Any) -> BackgroundTaskManager:
@@ -908,6 +1520,15 @@ def get_background_task_manager(context: Any) -> BackgroundTaskManager:
             session_id,
             canonical_root,
             owner_agent_id=owner_agent_id,
+            parent_agent_id=getattr(context, "parent_agent_id", None),
+            parent_session_id=getattr(context, "parent_session_id", None),
+            parent_session_chain=getattr(context, "parent_session_chain", []),
+            owner_chain=getattr(context, "owner_chain", []),
+            task_run_id=getattr(context, "task_run_id", None),
+            creating_turn_id=(
+                (getattr(context, "query_tracking", None) or {}).get("chainId")
+            ),
+            policy_id=getattr(context, "policy_id", None),
             on_complete=getattr(context, "on_background_task_complete", None),
             on_monitor_event=getattr(context, "on_background_monitor_event", None),
         )
@@ -916,8 +1537,50 @@ def get_background_task_manager(context: Any) -> BackgroundTaskManager:
     return manager
 
 
+async def stop_owned_or_descendant_task(
+    context: Any,
+    task_id: str,
+) -> dict[str, Any]:
+    manager = get_background_task_manager(context)
+    owner_agent_id = getattr(context, "agent_id", None)
+    try:
+        return await manager.stop(task_id, owner_agent_id=owner_agent_id)
+    except BackgroundTaskError as error:
+        if "different agent" not in str(error):
+            raise
+
+    store = getattr(context, "_store", None)
+    session_id = getattr(context, "session_id", None)
+    project_root = os.path.realpath(os.path.abspath(context.project_root))
+    if store is None or not session_id:
+        raise BackgroundTaskError("Descendant process control requires a persistent session")
+    descendants = store.list_descendant_process_tasks(
+        session_id, project_root, limit=500,
+    )
+    record = next(
+        (item for item in descendants if item.get("task_id") == task_id),
+        None,
+    )
+    if record is None:
+        raise BackgroundTaskError("Task is not owned by this agent or a descendant")
+    managers = getattr(context, "_background_task_managers", {})
+    child_key = (
+        record.get("session_id"),
+        project_root,
+        record.get("owner_agent_id"),
+    )
+    child_manager = managers.get(child_key)
+    if child_manager is None:
+        raise BackgroundTaskError(
+            "Descendant process manager is unavailable; process status is not assumed live",
+        )
+    return await child_manager.stop(
+        task_id, owner_agent_id=record.get("owner_agent_id"),
+    )
+
+
 __all__ = [
     "BackgroundTaskError", "BackgroundTaskManager", "DEFAULT_TASK_TIMEOUT_MS",
     "MAX_ACTIVE_TASKS", "MAX_TASK_OUTPUT_BYTES", "MAX_TASK_TIMEOUT_MS",
-    "get_background_task_manager",
+    "get_background_task_manager", "stop_owned_or_descendant_task",
 ]

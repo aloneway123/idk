@@ -19,6 +19,7 @@ execute_tool_streaming generator — next refactor).
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import os
 import tempfile
@@ -29,7 +30,9 @@ from messages import ToolResultMessage, create_user_message
 from permission_types import PermissionAskDecision, PermissionDecision
 from permissions import has_permissions_to_use_tool
 from registry import find
-from tool import Tool, ToolResult, ToolUseContext, ValidationResult
+from tool import (
+    Tool, ToolResult, ToolUseContext, ValidationResult, current_tool_use_id,
+)
 
 from loop_guard import LoopGuardState, check_loop
 
@@ -230,6 +233,54 @@ async def execute_tool(
                 tool_use_id, tool_name, f"Updated input invalid: {e}",
             )
 
+    execution_store = getattr(context, "_store", None)
+    execution_session = getattr(context, "session_id", None)
+    execution_root = getattr(context, "project_root", None)
+    journal_claimed = False
+    if (
+        tool_name not in {"Bash", "Monitor"}
+        and tool_use_id
+        and execution_store is not None
+        and execution_session
+        and execution_root
+    ):
+        try:
+            is_read_only = bool(tool.is_read_only(parsed_input))
+        except Exception:
+            is_read_only = False
+        if not is_read_only:
+            request_payload = json.dumps(
+                [tool_name, parsed_input.model_dump(mode="json")],
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+            request_hash = hashlib.sha256(request_payload.encode("utf-8")).hexdigest()
+            try:
+                journal_state = execution_store.claim_tool_execution(
+                    execution_session,
+                    execution_root,
+                    tool_use_id,
+                    tool_name,
+                    request_hash,
+                )
+            except Exception as error:
+                return _error_result(
+                    tool_use_id,
+                    tool_name,
+                    f"Could not claim side-effect execution safely: {type(error).__name__}.",
+                )
+            if journal_state != "claimed":
+                return _error_result(
+                    tool_use_id,
+                    tool_name,
+                    "This tool-call ID has a prior "
+                    f"{journal_state} execution record. It was not run again; "
+                    "inspect the session and affected resources before retrying.",
+                )
+            journal_claimed = True
+
     staged_path_alias: tuple[str, str] | None = None
     if (
         file_scope is not None
@@ -250,11 +301,16 @@ async def execute_tool(
             )
 
     # ── 8. Execute ──
+    tool_use_token = current_tool_use_id.set(tool_use_id)
     try:
         tool_result: ToolResult = await tool.call(
             parsed_input, context, can_use_tool, parent_message, on_progress,
         )
     except Exception as e:
+        if journal_claimed:
+            execution_store.finish_tool_execution(
+                execution_session, execution_root, tool_use_id, "uncertain",
+            )
         logger.error("Tool %s call() raised: %s", tool_name, e)
         error_message = str(e)
         if file_scope is not None and getattr(file_scope, "staging_root", None):
@@ -264,6 +320,12 @@ async def execute_tool(
             )
         return _error_result(
             tool_use_id, tool_name, f"Tool execution failed: {error_message}",
+        )
+    finally:
+        current_tool_use_id.reset(tool_use_token)
+    if journal_claimed:
+        execution_store.finish_tool_execution(
+            execution_session, execution_root, tool_use_id, "completed",
         )
 
     if staged_path_alias is not None:

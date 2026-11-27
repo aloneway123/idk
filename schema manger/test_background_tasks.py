@@ -5,7 +5,7 @@ import tempfile
 import time
 
 import background_tasks
-from background_tasks import BackgroundTaskManager
+from background_tasks import BackgroundTaskManager, route_process_event_to_context
 
 
 class MemoryStore:
@@ -24,6 +24,34 @@ class MemoryStore:
     def save_process_task(self, session_id, project_root, record):
         record = {**record, "project_root": project_root}
         self.records[(session_id, record["task_id"])] = dict(record)
+
+    def claim_process_task(
+        self, session_id, project_root, idempotency_key, request_hash, task,
+    ):
+        key = (session_id, project_root, idempotency_key)
+        existing = getattr(self, "idempotency", {}).get(key)
+        if existing is not None:
+            old_hash, task_id = existing
+            if old_hash != request_hash:
+                raise ValueError("Process idempotency key was reused with different arguments")
+            return False, self.get_process_task(session_id, project_root, task_id)
+        self.idempotency = getattr(self, "idempotency", {})
+        self.idempotency[key] = (request_hash, task["task_id"])
+        self.save_process_task(session_id, project_root, task)
+        return True, dict(task)
+
+    def get_process_task_by_idempotency(
+        self, session_id, project_root, idempotency_key, request_hash,
+    ):
+        existing = getattr(self, "idempotency", {}).get(
+            (session_id, project_root, idempotency_key),
+        )
+        if existing is None:
+            return None
+        old_hash, task_id = existing
+        if old_hash != request_hash:
+            raise ValueError("Process idempotency key was reused with different arguments")
+        return self.get_process_task(session_id, project_root, task_id)
 
     def get_process_task(self, session_id, project_root, task_id):
         record = self.records.get((session_id, task_id))
@@ -72,6 +100,28 @@ class MemoryStore:
 
 
 async def main():
+    parent_context = type("Context", (), {
+        "session_id": "parent-session",
+        "agent_id": None,
+    })()
+    child_event = {
+        "event_id": "child:output:1",
+        "session_id": "child-session",
+        "owner_agent_id": "child-agent",
+        "parent_session_chain": ["parent-session"],
+    }
+    routed_event = route_process_event_to_context(parent_context, child_event)
+    assert routed_event["session_id"] == "parent-session"
+    assert routed_event["owner_agent_id"] is None
+    assert routed_event["origin_session_id"] == "child-session"
+    assert routed_event["origin_agent_id"] == "child-agent"
+    unrelated_context = type("Context", (), {
+        "session_id": "unrelated-session",
+        "agent_id": None,
+    })()
+    assert route_process_event_to_context(unrelated_context, child_event) is None
+    print("✅ Process events route only to a recorded active ancestor")
+
     if os.name != "posix":
         print("⏭️ Background process tests currently require POSIX process groups")
         return
@@ -96,16 +146,45 @@ async def main():
             assert output.read() == "hello background\n"
         assert len(events) == 1
         assert events[0]["untrusted"] is True
-        assert events[0]["event_id"] == f"{task['task_id']}:completed"
+        assert events[0]["event_id"] == f"{task['task_id']}:completion:1"
+        assert manager._records[task["task_id"]]["terminal_cause"] == "natural_exit"
         print("✅ Background task completion persists bounded file output")
+
+        launch_marker = os.path.join(root, "idempotent-launch.txt")
+        idempotency_key = __import__("hashlib").sha256(b"one tool call").hexdigest()
+        launch_command = f"printf x >> {launch_marker!r}"
+        first_launch = await manager.start(
+            launch_command,
+            timeout_ms=2_000,
+            idempotency_key=idempotency_key,
+        )
+        replayed_launch = await manager.start(
+            launch_command,
+            timeout_ms=2_000,
+            idempotency_key=idempotency_key,
+        )
+        assert first_launch["task_id"] == replayed_launch["task_id"]
+        await manager.wait(first_launch["task_id"])
+        assert open(launch_marker, encoding="utf-8").read() == "x"
+        try:
+            await manager.start(
+                "printf y",
+                timeout_ms=2_000,
+                idempotency_key=idempotency_key,
+            )
+            raise AssertionError("Changed command reused a process idempotency key")
+        except ValueError as error:
+            assert "different arguments" in str(error)
+        print("✅ Replayed process launches return the same handle without rerunning")
 
         replayed_events = []
         replay_manager = BackgroundTaskManager(
             store, "session-a", root, on_complete=replayed_events.append,
         )
         await asyncio.sleep(0)
-        assert len(replayed_events) == 1
+        assert len(replayed_events) == 2
         replay_manager.acknowledge_completion(task["task_id"])
+        replay_manager.acknowledge_completion(first_launch["task_id"])
         acknowledged_events = []
         BackgroundTaskManager(
             store, "session-a", root, on_complete=acknowledged_events.append,
@@ -115,9 +194,14 @@ async def main():
         print("✅ Unacknowledged completion replays once and acknowledged events stay quiet")
 
         stop_task = await manager.start("sleep 10", timeout_ms=5_000)
-        stopped = await manager.stop(stop_task["task_id"])
+        stopped, stopped_again = await asyncio.gather(
+            manager.stop(stop_task["task_id"]),
+            manager.stop(stop_task["task_id"]),
+        )
         assert stopped["status"] == "cancelled", stopped
-        assert len(events) == 1, "user cancellation must suppress completion wake"
+        assert stopped["terminal_cause"] == "user_stop"
+        assert stopped_again["status"] == "cancelled", stopped_again
+        assert len(events) == 2, "user cancellation must suppress completion wake"
         print("✅ Stop terminates the owned process without completion notification")
 
         ephemeral = await manager.start(
@@ -291,6 +375,9 @@ async def main():
         )
         await asyncio.wait_for(shutdown_event_ready.wait(), timeout=2)
         await shutdown_monitor.close()
+        assert store.get_process_task(
+            "session-monitor-shutdown", root, shutdown_task["task_id"],
+        )["terminal_cause"] == "owner_ended"
         replay_after_shutdown = []
         shutdown_restart = BackgroundTaskManager(
             store,

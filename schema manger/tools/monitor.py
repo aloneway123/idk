@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from background_tasks import (
     MAX_MONITOR_TIMEOUT_MS,
     get_background_task_manager,
+    process_tool_idempotency_key,
 )
 from permission_types import OtherReason, PermissionAskDecision
 from permissions import has_permissions_to_use_tool
@@ -129,6 +130,7 @@ async def _monitor(
             description=input.description or "Command monitor",
             owner_agent_id=getattr(context, "agent_id", None),
             task_type="monitor",
+            idempotency_key=process_tool_idempotency_key(context, "monitor-command"),
             on_output=on_output,
         )
     else:
@@ -144,6 +146,7 @@ async def _monitor(
             timeout_ms=input.timeout_ms,
             description=input.description or "WebSocket monitor",
             owner_agent_id=getattr(context, "agent_id", None),
+            idempotency_key=process_tool_idempotency_key(context, "monitor-websocket"),
             on_output=on_output,
         )
     return ToolResult(data={"monitor": task})

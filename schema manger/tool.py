@@ -12,12 +12,18 @@ structure (they're tightly coupled).
 from __future__ import annotations
 
 import inspect
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 from pydantic import BaseModel
 from permission_types import PermissionResult, PermissionAllowDecision
 # State types — ToolUseContext references these
 from state import AppState, FileStateCache, ToolPermissionContext
+
+
+current_tool_use_id: ContextVar[str | None] = ContextVar(
+    "current_tool_use_id", default=None,
+)
 
 
 # ── Default callables for ToolUseContext ──────────────────────────────────
@@ -80,6 +86,12 @@ class ToolUseContext:
     # ── Sub-agent identity ──
     agent_id: str | None = None
     agent_type: str | None = None
+    parent_agent_id: str | None = None
+    parent_session_id: str | None = None
+    parent_session_chain: list[str] = field(default_factory=list)
+    owner_chain: list[str] = field(default_factory=list)
+    task_run_id: str | None = None
+    policy_id: str | None = None
     allowed_tool_names: frozenset[str] | None = None
     file_scope: Any = None
     project_root: str | None = None

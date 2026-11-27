@@ -150,6 +150,12 @@ async def main():
             worker = params.tool_use_context
             prompt = params.messages[0].content
             task_id = prompt.split("\n", 1)[0].removeprefix("Task ID: ")
+            assert worker.parent_session_id == "parent-session"
+            assert "parent-session" in worker.parent_session_chain
+            assert task_id in worker.owner_chain
+            if params.query_source != "task_verifier":
+                assert worker.task_run_id
+            assert worker.policy_id
             if params.query_source == "task_verifier":
                 verifier_models[task_id] = worker.model_override
                 verifier_tools[task_id] = worker.allowed_tool_names

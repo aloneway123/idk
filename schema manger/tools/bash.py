@@ -397,7 +397,10 @@ async def _managed_foreground_call(
     ctx: ToolUseContext,
     on_progress: Any,
 ) -> ToolResult:
-    from background_tasks import get_background_task_manager
+    from background_tasks import (
+        get_background_task_manager,
+        process_tool_idempotency_key,
+    )
 
     manager = get_background_task_manager(ctx)
 
@@ -415,6 +418,7 @@ async def _managed_foreground_call(
         timeout_ms=timeout_ms,
         description=input.description,
         owner_agent_id=getattr(ctx, "agent_id", None),
+        idempotency_key=process_tool_idempotency_key(ctx, "bash"),
         background_visible=False,
         notify_completion=False,
         on_output=report_progress,
@@ -532,7 +536,10 @@ async def _call(
     workflow_sandboxed = bool(getattr(ctx, "workflow_sandbox_root", None))
 
     if input.run_in_background:
-        from background_tasks import get_background_task_manager
+        from background_tasks import (
+            get_background_task_manager,
+            process_tool_idempotency_key,
+        )
 
         manager = get_background_task_manager(ctx)
         task = await manager.start(
@@ -540,6 +547,7 @@ async def _call(
             timeout_ms=timeout_ms,
             description=input.description,
             owner_agent_id=getattr(ctx, "agent_id", None),
+            idempotency_key=process_tool_idempotency_key(ctx, "bash"),
         )
         return ToolResult(data={"background_task": task})
 

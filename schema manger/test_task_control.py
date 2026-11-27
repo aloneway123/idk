@@ -5,6 +5,7 @@ import os
 import tempfile
 
 from execute import execute_tool
+from background_tasks import BackgroundTaskManager
 from registry import clear, register
 from state import AppState, FileStateCache, ToolPermissionContext
 from store import Store
@@ -60,6 +61,43 @@ async def main():
         assert listing["tasks"][0]["task_id"] == task["task_id"]
         print("✅ TaskList returns owned active handles")
 
+        child_manager = BackgroundTaskManager(
+            context._store,
+            "child-session",
+            root,
+            owner_agent_id="child-agent",
+            parent_session_id=context.session_id,
+            parent_session_chain=[context.session_id],
+            owner_chain=["child-agent"],
+        )
+        child_record = await child_manager.start(
+            "sleep 10",
+            timeout_ms=10_000,
+            description="child-owned monitor record",
+            owner_agent_id="child-agent",
+            task_type="monitor",
+        )
+        context._background_task_managers[
+            ("child-session", os.path.realpath(root), "child-agent")
+        ] = child_manager
+        child_listed = await execute_tool({
+            "id": "list-children",
+            "name": "TaskList",
+            "input": {"include_children": True},
+        }, context, approve)
+        child_listing = json.loads(child_listed.result_message.content)
+        assert any(
+            item["task_id"] == child_record["task_id"]
+            for item in child_listing["tasks"]
+        )
+        child_stopped = await execute_tool({
+            "id": "stop-child",
+            "name": "TaskStop",
+            "input": {"task_id": child_record["task_id"]},
+        }, context, approve)
+        assert json.loads(child_stopped.result_message.content)["task"]["status"] == "cancelled"
+        print("✅ Parent TaskList and TaskStop are limited to persisted descendants")
+
         stopped = await execute_tool({
             "id": "stop-1",
             "name": "TaskStop",
@@ -86,6 +124,7 @@ async def main():
         print("✅ TaskForget asks approval and deletes the completed task output")
 
         await context._background_task_manager.close()
+        await child_manager.close()
         context._store.close()
     clear()
 

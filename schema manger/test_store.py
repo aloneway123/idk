@@ -142,6 +142,53 @@ def main():
     assert store.get_process_task(sid, tmp, "b12345678") == process_task
     assert store.get_process_task(sid, os.path.join(tmp, "other-project"), "b12345678") is None
     assert store.list_process_tasks(sid, tmp) == [process_task]
+    process_claim = {
+        **process_task,
+        "task_id": "bclaim0001",
+        "status": "queued",
+        "idempotency_key": "tool-call-key",
+    }
+    request_hash = hashlib.sha256(b"same command").hexdigest()
+    created, claimed = store.claim_process_task(
+        sid, tmp, "tool-call-key", request_hash, process_claim,
+    )
+    assert created and claimed["task_id"] == "bclaim0001"
+    created_again, existing = store.claim_process_task(
+        sid, tmp, "tool-call-key", request_hash, {
+            **process_claim, "task_id": "bclaim0002",
+        },
+    )
+    assert not created_again and existing["task_id"] == "bclaim0001"
+    try:
+        store.claim_process_task(
+            sid, tmp, "tool-call-key", hashlib.sha256(b"different command").hexdigest(),
+            process_claim,
+        )
+        raise AssertionError("Process idempotency accepted changed arguments")
+    except ValueError as error:
+        assert "different arguments" in str(error)
+    print("✅ Process launch claims deduplicate identical calls and reject changed input")
+    tool_call_hash = hashlib.sha256(b"Write file A").hexdigest()
+    assert store.claim_tool_execution(
+        sid, tmp, "tool-call-1", "Write", tool_call_hash,
+    ) == "claimed"
+    assert store.claim_tool_execution(
+        sid, tmp, "tool-call-1", "Write", tool_call_hash,
+    ) == "running"
+    try:
+        store.claim_tool_execution(
+            sid, tmp, "tool-call-1", "Write",
+            hashlib.sha256(b"Write file B").hexdigest(),
+        )
+        raise AssertionError("Tool execution journal accepted changed arguments")
+    except ValueError as error:
+        assert "different tool arguments" in str(error)
+    store.finish_tool_execution(sid, tmp, "tool-call-1", "uncertain")
+    assert store.claim_tool_execution(
+        sid, tmp, "tool-call-1", "Write", tool_call_hash,
+    ) == "uncertain"
+    assert store.list_uncertain_tool_executions(sid, tmp)[0]["tool_use_id"] == "tool-call-1"
+    print("✅ Side-effect tool calls remain non-replayable after uncertain completion")
     for index in range(110):
         store.save_process_task(sid, tmp, {
             "schema_version": "1.0",
@@ -150,7 +197,30 @@ def main():
             "status": "completed",
             "output_file": os.path.join(tmp, f"output-{index}.log"),
         })
-    assert len(store.list_process_tasks(sid, tmp, limit=None)) == 111
+    assert len(store.list_process_tasks(sid, tmp, limit=None)) == 112
+    descendant_record = {
+        "schema_version": "1.0",
+        "task_id": "bchild0001",
+        "type": "monitor",
+        "status": "running",
+        "owner_agent_id": "child-agent",
+        "parent_agent_id": None,
+        "parent_session_id": "parent-session",
+        "parent_session_chain": ["parent-session"],
+        "owner_chain": ["child-agent"],
+    }
+    unrelated_record = {
+        **descendant_record,
+        "task_id": "bunrelated1",
+        "parent_session_id": "other-parent",
+        "parent_session_chain": ["other-parent"],
+    }
+    store.save_process_task("child-session", tmp, descendant_record)
+    store.save_process_task("unrelated-session", tmp, unrelated_record)
+    assert store.list_descendant_process_tasks("parent-session", tmp) == [
+        descendant_record,
+    ]
+    print("✅ Parent process listing is scoped to persisted descendant ancestry")
     store.delete_process_task(sid, tmp, "b12345678")
     assert store.get_process_task(sid, tmp, "b12345678") is None
     print("✅ Process handles persist with session/project isolation")
@@ -177,6 +247,214 @@ def main():
     store.acknowledge_process_event(sid, tmp, monitor_event["event_id"])
     assert not store.list_pending_process_events(sid, tmp)
     print("✅ Monitor outbox persists, deduplicates, and acknowledges across reopen")
+
+    second_monitor_event = {
+        **monitor_event,
+        "event_id": "monitor-task:output:2",
+        "sequence": 2,
+        "message": "second untrusted event",
+    }
+    store.append_process_event(sid, tmp, "monitor-task", second_monitor_event)
+    completion_record = {
+        "schema_version": "1.0",
+        "task_id": "background-task",
+        "type": "local_bash",
+        "status": "completed",
+        "owner_agent_id": None,
+        "completion_event_id": "background-task:completion:1",
+        "completion_acknowledged": False,
+        "completion_suppressed": False,
+    }
+    store.save_process_task(sid, tmp, completion_record)
+    completion_event = {
+        "event_id": "background-task:completion:1",
+        "type": "process_completed",
+        "session_id": sid,
+        "task_id": "background-task",
+        "owner_agent_id": None,
+        "sequence": 1,
+    }
+    events = [second_monitor_event, completion_event]
+    wake = store.persist_process_wake(
+        sid,
+        tmp,
+        None,
+        events,
+        lambda fresh: "Wake for " + ", ".join(event["event_id"] for event in fresh),
+    )
+    assert wake is not None and wake["state"] == "queued"
+    assert set(wake["event_ids"]) == {
+        second_monitor_event["event_id"], completion_event["event_id"],
+    }
+    assert not store.list_pending_process_events(sid, tmp)
+    assert store.get_process_task(sid, tmp, "background-task")["completion_acknowledged"]
+    duplicate_wake = store.persist_process_wake(
+        sid,
+        tmp,
+        None,
+        events,
+        lambda fresh: "must not be persisted twice",
+    )
+    assert duplicate_wake is None
+    assert len(store.list_process_wake_turns(sid, tmp)) == 1
+    assert store.get_process_wake_cursor(sid, tmp, "monitor-task") == 0
+    first_gap_event = {
+        **monitor_event,
+        "event_id": "monitor-task:output:1",
+        "sequence": 1,
+        "message": "first untrusted event",
+    }
+    store.append_process_event(sid, tmp, "monitor-task", first_gap_event)
+    gap_wake = store.persist_process_wake(
+        sid, tmp, None, [first_gap_event], lambda _fresh: "close sequence gap",
+    )
+    assert gap_wake is not None
+    assert store.get_process_wake_cursor(sid, tmp, "monitor-task") == 2
+    assert store.db.execute(
+        "SELECT COUNT(*) FROM process_wake_receipts WHERE task_id = ?",
+        ("monitor-task",),
+    ).fetchone()[0] == 0
+    assert store.persist_process_wake(
+        sid, tmp, None, [first_gap_event], lambda _fresh: "duplicate",
+    ) is None
+    budget_states = []
+    for sequence in range(1, 8):
+        budget_event = {
+            "event_id": f"budget-task:output:{sequence}",
+            "type": "monitor_output",
+            "session_id": "budget-session",
+            "task_id": "budget-task",
+            "owner_agent_id": "budget-owner",
+            "sequence": sequence,
+            "message": f"event {sequence}",
+        }
+        budget_wake = store.persist_process_wake(
+            "budget-session", tmp, "budget-owner", [budget_event],
+            lambda fresh: fresh[0]["message"],
+        )
+        budget_states.append(budget_wake["state"])
+    assert budget_states == ["queued"] * 6 + ["deferred"]
+    deferred_wakes = store.list_process_wake_turns(
+        "budget-session", tmp, states=("deferred",),
+    )
+    assert len(deferred_wakes) == 1 and deferred_wakes[0]["prompt"] == "event 7"
+    assert store.claim_process_wake(wake["wake_id"])
+    assert not store.claim_process_wake(wake["wake_id"])
+    assert store.interrupt_unfinished_process_wakes(sid, tmp) == 2
+    interrupted = store.list_process_wake_turns(sid, tmp, states=("interrupted",))
+    assert interrupted[0]["prompt"] == wake["prompt"]
+    print("✅ Wake prompt, receipts, and acknowledgements persist atomically and deduplicate")
+
+    stoppable_event = {
+        "event_id": "stoppable-monitor:output:1",
+        "type": "monitor_output",
+        "session_id": "stop-wake-session",
+        "task_id": "stoppable-monitor",
+        "owner_agent_id": None,
+        "sequence": 1,
+        "message": "do not wake after stop",
+    }
+    stoppable_wake = store.persist_process_wake(
+        "stop-wake-session", tmp, None, [stoppable_event],
+        lambda fresh: fresh[0]["message"],
+    )
+    assert stoppable_wake["state"] == "queued"
+    assert store.suppress_process_wakes_for_task(
+        "stop-wake-session", tmp, "stoppable-monitor",
+    ) == 1
+    assert not store.claim_process_wake(stoppable_wake["wake_id"])
+    assert store.list_process_wake_turns(
+        "stop-wake-session", tmp, states=("suppressed",),
+    )[0]["wake_id"] == stoppable_wake["wake_id"]
+    print("✅ Stopping a Monitor suppresses unclaimed queued wake turns")
+
+    child_task = {
+        "schema_version": "1.0",
+        "task_id": "bchildwake01",
+        "type": "monitor",
+        "status": "completed",
+        "session_id": "child-wake-session",
+        "project_root": tmp,
+        "owner_agent_id": "child-worker",
+        "parent_session_id": "parent-wake-session",
+        "parent_session_chain": ["parent-wake-session"],
+        "completion_event_id": "bchildwake01:completion:2",
+        "completion_sequence": 2,
+        "completion_acknowledged": False,
+        "completion_suppressed": False,
+    }
+    child_output_event = {
+        "event_id": "bchildwake01:output:1",
+        "type": "monitor_output",
+        "session_id": "child-wake-session",
+        "task_id": "bchildwake01",
+        "owner_agent_id": "child-worker",
+        "sequence": 1,
+        "message": "child event",
+        "untrusted": True,
+    }
+    store.save_process_task("child-wake-session", tmp, child_task)
+    store.append_process_event(
+        "child-wake-session", tmp, "bchildwake01", child_output_event,
+    )
+    parent_events = [
+        {
+            **child_output_event,
+            "origin_session_id": "child-wake-session",
+            "origin_agent_id": "child-worker",
+            "session_id": "parent-wake-session",
+            "owner_agent_id": None,
+        },
+        {
+            "event_id": child_task["completion_event_id"],
+            "type": "process_completed",
+            "session_id": "parent-wake-session",
+            "task_id": "bchildwake01",
+            "owner_agent_id": None,
+            "origin_session_id": "child-wake-session",
+            "origin_agent_id": "child-worker",
+            "sequence": 2,
+            "status": "completed",
+        },
+    ]
+    parent_wake = store.persist_process_wake(
+        "parent-wake-session", tmp, None, parent_events,
+        lambda fresh: "parent handled " + ", ".join(
+            event["event_id"] for event in fresh
+        ),
+    )
+    assert parent_wake is not None
+    assert store.get_process_task(
+        "child-wake-session", tmp, "bchildwake01",
+    )["completion_acknowledged"]
+    assert not store.list_pending_process_events("child-wake-session", tmp)
+    assert store.get_process_wake_cursor(
+        "parent-wake-session", tmp, "bchildwake01",
+    ) == 2
+    print("✅ Parent wake receipts atomically acknowledge child-session sources")
+
+    unclaimed_event = {
+        "event_id": "unclaimed-child:output:1",
+        "type": "monitor_output",
+        "session_id": "unclaimed-child-session",
+        "task_id": "unclaimed-child",
+        "owner_agent_id": "unclaimed-agent",
+        "sequence": 1,
+        "message": "park this event",
+    }
+    store.append_process_event(
+        "unclaimed-child-session", tmp, "unclaimed-child", unclaimed_event,
+    )
+    unclaimed_wake = store.persist_unclaimed_process_wake(
+        "unclaimed-child-session", tmp, "unclaimed-agent", unclaimed_event,
+    )
+    assert unclaimed_wake["state"] == "unclaimed"
+    assert not store.list_pending_process_events("unclaimed-child-session", tmp)
+    assert not store.claim_process_wake(unclaimed_wake["wake_id"])
+    assert store.list_process_wake_turns(
+        "unclaimed-child-session", tmp, states=("unclaimed",),
+    )[0]["prompt"].startswith("[Unclaimed process event.")
+    print("✅ Unroutable child events are parked without waking an agent")
 
     store.save_process_task(sid, tmp, {
         "schema_version": "1.0",

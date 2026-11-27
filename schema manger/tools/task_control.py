@@ -6,7 +6,11 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from background_tasks import BackgroundTaskError, get_background_task_manager
+from background_tasks import (
+    BackgroundTaskError,
+    get_background_task_manager,
+    stop_owned_or_descendant_task,
+)
 from permission_types import (
     OtherReason,
     PermissionAllowDecision,
@@ -18,6 +22,7 @@ from tool import ToolResult, ToolUseContext, build_tool
 class TaskListInput(BaseModel):
     limit: int = Field(default=30, ge=1, le=100)
     include_completed: bool = True
+    include_children: bool = False
 
 
 class TaskStopInput(BaseModel):
@@ -45,9 +50,18 @@ async def _list_tasks(
     _on_progress=None,
 ) -> ToolResult:
     manager = get_background_task_manager(context)
-    tasks = manager.list_tasks(limit=input.limit)
+    tasks = manager.list_tasks(
+        limit=input.limit,
+        include_children=input.include_children,
+    )
     if not input.include_completed:
-        tasks = [task for task in tasks if task.get("status") in {"queued", "running"}]
+        tasks = [
+            task for task in tasks
+            if task.get("status") in {
+                "queued", "running", "cancel_requested", "cancelling",
+                "cancel_failed",
+            }
+        ]
     return ToolResult(data={"tasks": tasks})
 
 
@@ -59,10 +73,7 @@ async def _stop_task(
     _on_progress=None,
 ) -> ToolResult:
     try:
-        task = await get_background_task_manager(context).stop(
-            input.task_id,
-            owner_agent_id=getattr(context, "agent_id", None),
-        )
+        task = await stop_owned_or_descendant_task(context, input.task_id)
     except BackgroundTaskError as error:
         return ToolResult(data={"is_error": True, "error": str(error)})
     return ToolResult(data={"task": task})
@@ -114,8 +125,8 @@ async def _ask_to_forget(input: TaskForgetInput, _context: ToolUseContext):
 
 TaskListTool = build_tool(
     name="TaskList",
-    description="List background tasks owned by this agent session",
-    prompt="Inspect running and completed background process handles.",
+    description="List background tasks owned by this agent session, optionally including descendants",
+    prompt="Inspect running and completed process handles; descendant visibility is read-only.",
     input_schema=TaskListInput,
     call=_list_tasks,
     map_tool_result_to_tool_result_block_param=_map_result,

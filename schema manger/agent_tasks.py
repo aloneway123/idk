@@ -864,6 +864,7 @@ def _child_context(
     task: TaskSpec,
     scope: TaskFileScope,
     allowed_tools: frozenset[str],
+    task_run_id: str | None = None,
 ) -> ToolUseContext:
     parent_state = parent.get_app_state()
     child_state = AppState(
@@ -887,6 +888,27 @@ def _child_context(
     child.messages = []
     child.agent_id = task.id
     child.agent_type = "task_worker"
+    child.parent_agent_id = getattr(parent, "agent_id", None)
+    child.parent_session_id = getattr(parent, "session_id", None)
+    child.parent_session_chain = [
+        *getattr(parent, "parent_session_chain", []),
+        *([parent.session_id] if getattr(parent, "session_id", None) else []),
+    ]
+    child.owner_chain = [
+        *getattr(parent, "owner_chain", []),
+        *([parent.agent_id] if getattr(parent, "agent_id", None) else []),
+        task.id,
+    ]
+    child.task_run_id = task_run_id
+    child.policy_id = hashlib.sha256(json.dumps(
+        {
+            "tools": sorted(allowed_tools),
+            "read_paths": sorted(scope.read_paths),
+            "write_paths": sorted(scope.write_paths),
+        },
+        ensure_ascii=True,
+        sort_keys=True,
+    ).encode("utf-8")).hexdigest()
     parent_model = (
         getattr(parent, "model_override", None)
         or getattr(parent, "_fallback_model", None)
@@ -949,9 +971,12 @@ async def _verify_task_result(
     parent: ToolUseContext,
     can_use_tool: Any,
     worker_model: str,
+    task_run_id: str | None = None,
 ) -> VerificationResult:
     verifier_model = _resolve_verifier_model(worker_model, parent)
-    verifier = _child_context(parent, task, scope, frozenset({"Read"}))
+    verifier = _child_context(
+        parent, task, scope, frozenset({"Read"}), task_run_id,
+    )
     verifier.model_override = verifier_model
     verifier.agent_type = "task_verifier"
     verifier.allowed_tool_names = frozenset({"Read"})
@@ -1060,7 +1085,7 @@ async def _run_child_task(
 ) -> TaskResultEnvelope:
     budget = budget_override or task.budget
     allowed = WRITE_WORKER_TOOLS if task.write_files else READ_ONLY_WORKER_TOOLS
-    child = _child_context(parent, task, scope, allowed)
+    child = _child_context(parent, task, scope, allowed, run_id)
     if model_override is not None:
         child.model_override = model_override
     base_prompt = getattr(parent, "rendered_system_prompt", None)
@@ -1337,6 +1362,7 @@ async def _run_child_task(
             parent,
             can_use_tool,
             child.model_override,
+            run_id,
         )
         usage = WorkerUsage(
             input_tokens=usage.input_tokens + verification.usage.input_tokens,
