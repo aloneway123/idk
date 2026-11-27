@@ -1,0 +1,425 @@
+
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_bash.py
+
+The architecture’s risky gap now has a durable fallback: incomplete turns are surfaced, not replayed; launch retries are keyed; kills carry causes; and wake loops are budgeted. I’m tightening transaction validation and ensuring batched prompts include only newly accepted event IDs, then I’ll add crash/dedup tests and do the final ripple pass.
+
+Generating patch (37 lines) in 
+
+
+```
+
+```
+Wake events now have session/owner validation, and completion events must match an unsuppressed persisted handle. I’m rerunning Store tests immediately before changing the UI prompt builders.
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_store.py
+Tool execution failed with exit code 1
+
+The stricter Store check correctly rejected the test’s synthetic completion event because its saved task record lacked a matching `completion_event_id`. I’m fixing the fixture to represent a real manager record and rerunning `test_store.py`.
+
+Generating patch (16 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_store.py
+
+The Store tests pass with ownership validation. I’m now making the prompt builder honor the transaction’s `fresh_events` result, so mixed batches cannot include already-received items or inflate a wake’s side effects.
+
+Read , lines 500 to 670
+
+Read , lines 1480 to 1635
+
+Read , lines 670 to 735
+
+Read , lines 1635 to 1715
+
+Generating patch (91 lines) in 
+
+
+```
+
+```
+Chainlit now builds the persisted prompt from fresh receipts only and filters the displayed batch to those IDs. I’m rerunning its focused test before applying the same change to Textual.
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_monitor.py
+Tool execution failed with exit code 1
+
+The Chainlit test exposed a synthetic completion event missing its required `process_completed` type and matching sequenced handle ID. The real manager emits both; I’m correcting the fixture and rerunning the same test.
+
+Generating patch (18 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_monitor.py
+
+Chainlit now passes with the real completion event contract. I’m applying the same fresh-ID filtering to Textual so a partly duplicated batch cannot put already-consumed events back into a wake prompt.
+
+Generating patch (102 lines) in 
+
+
+```
+
+```
+Textual’s prompt builders are now tied to the accepted event set. I’m running its focused UI test immediately; this should catch any wiring mismatch in the batch-to-turn mapping.
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_ui.py
+Tool execution failed with exit code 1
+
+The focused test found the expected local wiring miss: after moving prompt construction into the Store callback, the in-memory mapping still referenced the old local variable. I’m assigning the persisted prompt from the wake record in both paths and rerunning `test_ui.py`.
+
+Generating patch (15 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_ui.py
+
+Textual’s prompt mapping is fixed and its focused UI test passes. The supported process track is now implemented through durable wakes, launch dedup, causes/cancellation states, ancestry metadata, read-only descendant listing, and wake budgets; I’m adding the last targeted ownership/cancellation tests before the end-of-pass ripple suite.
+
+Searched for regex `async def _watch\(|def _notify_completion|def stop\(|async def close\(|terminal_cause|completion_event_id` (`**/schema manger/background_tasks.py`), 34 results
+
+Searched for regex `state.*queued|state.*deferred|interrupt_unfinished_process_wakes|persist_process_wake` (`**/schema manger/{chainlit_app.py,ui.py,store.py}`), 24 results
+
+Read , lines 110 to 180
+
+Read 
+
+The code review found one useful coverage gap: Store descendant filtering is tested, but the model-facing `TaskList(include_children=true)` route is not. I’m adding that regression and checking wake state helpers for consistency before the final test pass.
+
+Generating patch (31 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+
+Generating patch (12 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (8 lines) in 
+
+
+```
+
+```
+The parent-only TaskList route passes its integration test. I’m tightening the idempotency fingerprint to include user-visible launch mode/notification settings, so replaying the same tool ID with changed arguments is rejected instead of silently reusing a handle.
+
+Generating patch (17 lines) in 
+
+Searched for text `request_hash = hashlib.sha256` (`**/schema manger/background_tasks.py`), 2 results
+
+Read , lines 310 to 335
+
+Read , lines 500 to 518
+
+Generating patch (10 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+Tool execution failed with exit code 1
+
+The focused test hit an indentation error in the earlier completion-payload edit, before any test logic ran. I’m correcting that syntax issue in the same process manager slice and rerunning `test_background_tasks.py`.
+
+Read , lines 842 to 875
+
+Read , lines 830 to 890
+
+Generating patch (18 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+
+The stored wake prompt now uses fresh-only payloads in both UIs; the new descendant-list route is read-only and tested. I’m doing a final correctness sweep on cancellation-failure/restart states and adding Monitor replay coverage before updating the handoff documents.
+
+Searched for regex `status.*queued.*running|status.*running.*queued|\{"queued", "running"\}` (`**/schema manger/background_tasks.py`), 5 results
+
+Read , lines 215 to 235
+
+Read , lines 880 to 915
+
+Generating patch (47 lines) in 
+
+Searched for regex `\{"queued", "running"\}|"queued", "running", "cancel_requested"` (`**/schema manger/background_tasks.py`), 8 results
+
+Generating patch (50 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (17 lines) in 
+
+
+```
+
+```
+Cancellation-uncertain records are now retained in quotas and visible to `TaskList(include_completed=false)`; repeated stop can retry, and restart marks uncertain active records orphaned. I’m validating that lifecycle change before adding the final Monitor idempotency test.
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+
+Generating patch (38 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_monitor.py
+
+Generating patch (18 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+
+Bash and command Monitor replay tests now prove one handle/one side effect; concurrent double-stop and owner-ended shutdown attribution also pass. I’m adding the last WebSocket cause assertion, then I’ll update both handoff docs and run the complete process/Monitor ripple suite.
+
+Generating patch (10 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_monitor.py
+
+The final focused WebSocket regression passes. I’m updating the roadmap and overview to record the implemented wake/cancellation/ownership contract and be explicit that MCP Tasks backgrounding remains unsupported by the installed SDK, so MCP calls stay foreground.
+
+Generating patch (6 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (11 lines) in 
+
+
+```
+
+```
+Both handoffs now reflect the implemented guarantees and the remaining gates. I’m checking for contradictory older wording, then I’ll run the full relevant offline suite and static/diff checks as the final ripple pass.
+
+Checked , , , , , , , , , , , , , , , , , no problems found
+
+Searched for regex `exactly-once|MCP auto-backgrounding|TaskList\(include_children|40/42|crash.*replay|coalesced wake` (`**/memory/{schema-manager-overview.md,plan_mode.md}`), 4 results
+
+Searched for regex `cancel_failed|cancel_requested|parent_session_chain|terminal_cause|completion_sequence` (`**/schema manger/{background_tasks.py,store.py,agent_tasks.py,task_control.py}`), 75 results
+
+Static checks are clean, but the consistency search found duplicated cancellation entries and duplicate shutdown handling from an earlier patch correction. I’m cleaning those up now, then I’ll update the roadmap’s old “exactly-once” test wording to “effectively once” and run the complete focused suite.
+
+Read , lines 1090 to 1188
+
+Generating patch (12 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+
+Cancellation retry paths now pass again. The only stale roadmap language I found is a test wish for “exactly-once” delivery; I’m changing it to the implemented, testable target: idempotent handling under at-least-once delivery, with sequence-gap detection.
+
+Generating patch (6 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (9 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+
+The cancellation-failure gate passes its lifecycle test. I’m at the final ripple pass now: Store, process manager, Bash/Monitor, Task ownership, both UIs, executor, query integration, and imports; then I’ll inspect diagnostics and the scoped diff.
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_store.py && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_bash.py && PYTHONDONTWRITEBYTECODE=1 python test_monitor.py && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py && PYTHONDONTWRITEBYTECODE=1 python test_ui.py && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_execute.py && PYTHONDONTWRITEBYTECODE=1 python test_streaming_executor.py && PYTHONDONTWRITEBYTECODE=1 python test_task_query_integration.py && PYTHONDONTWRITEBYTECODE=1 python test_imports.py
+
+The full focused ripple suite passed, including idempotent Bash/Monitor replay, wake cursor gaps and budget, Task worker ancestry, TaskList descendant visibility, cancellation, both UIs, and imports. I’m checking editor diagnostics, whitespace, and the final changed-file scope now.
+
+Ran terminal command:  git -C .. diff --check -- memory/plan_mode.md memory/schema-manager-overview.md 'schema manger/background_tasks.py' 'schema manger/store.py' 'schema manger/agent_tasks.py' 'schema manger/execute.py' 'schema manger/tool.py' 'schema manger/chainlit_app.py' 'schema manger/ui.py' 'schema manger/tools/bash.py' 'schema manger/tools/monitor.py' 'schema manger/tools/task_control.py' 'schema manger/test_store.py' 'schema manger/test_background_tasks.py' 'schema manger/test_bash.py' 'schema manger/test_monitor.py' 'schema manger/test_ui.py' 'schema manger/test_agent_tasks.py' 'schema manger/test_task_control.py' && git -C .. status --short -- memory/plan_mode.md memory/schema-manager-overview.md 'schema manger/background_tasks.py' 'schema manger/store.py' 'schema manger/agent_tasks.py' 'schema manger/execute.py' 'schema manger/tool.py' 'schema manger/chainlit_app.py' 'schema manger/ui.py' 'schema manger/tools/bash.py' 'schema manger/tools/monitor.py' 'schema manger/tools/task_control.py' 'schema manger/test_store.py' 'schema manger/test_background_tasks.py' 'schema manger/test_bash.py' 'schema manger/test_monitor.py' 'schema manger/test_ui.py' 'schema manger/test_agent_tasks.py' 'schema manger/test_task_control.py' && git -C .. diff --stat -- memory/plan_mode.md memory/schema-manager-overview.md 'schema manger/background_tasks.py' 'schema manger/store.py' 'schema manger/agent_tasks.py' 'schema manger/execute.py' 'schema manger/tool.py' 'schema manger/chainlit_app.py' 'schema manger/ui.py' 'schema manger/tools/bash.py' 'schema manger/tools/monitor.py' 'schema manger/tools/task_control.py' 'schema manger/test_store.py' 'schema manger/test_background_tasks.py' 'schema manger/test_bash.py' 'schema manger/test_monitor.py' 'schema manger/test_ui.py' 'schema manger/test_agent_tasks.py' 'schema manger/test_task_control.py'
+
+Checked , , , , , , , , , , , , , , , , , , , no problems found
+
+One last race surfaced in the audit: a Monitor’s wake can already be queued when the user stops that Monitor. I’m adding a transactional queued-to-running claim and suppressing queued/deferred wakes on explicit stop, so a stopped watch cannot trigger a later agent turn; already-running turns will finish as designed.
+
+Generating patch (54 lines) in 
+
+
+```
+
+```
+The Store now supports atomic wake claiming and stop-time suppression. I’m running Store regressions immediately to validate those state transitions before wiring them to `TaskStop`.
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_store.py
+
+Generating patch (35 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_store.py
+
+The Store tests confirm wake turns can be claimed only once and a queued Monitor wake becomes unclaimable after stop. I’m connecting that suppression to the manager’s explicit `TaskStop` path now.
+
+Generating patch (16 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+
+Explicit Monitor stop now suppresses queued/deferred wake records transactionally. I’m switching both UI consumers to atomically claim a wake immediately before starting its turn, so stop and turn-start races resolve to one winner.
+
+Generating patch (29 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_monitor.py
+
+Generating patch (26 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_ui.py
+
+Both UIs now atomically claim a wake before starting a turn, and their focused tests pass. I’m adding the end-to-end race regression: persist a Monitor wake, stop the still-running Monitor, and verify the UI cannot claim that queued wake afterward.
+
+Generating patch (39 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_monitor.py
+
+The stop-before-turn race is covered end to end and passes. One backpressure edge remains: after a batch is deferred, either UI must still schedule later events from its pending queue; I’m fixing that and removing a redundant event acknowledgement before the final test pass.
+
+Generating patch (23 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (21 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_monitor.py && PYTHONDONTWRITEBYTECODE=1 python test_ui.py
+
+Deferred event queues continue draining now, and the Monitor/Chainlit/Textual focused tests pass after the stop-race changes. I’m updating the handoffs to call out that explicit Monitor stop suppresses any unclaimed wake, then I’ll run the final full focused suite and diagnostics.
+
+Generating patch (6 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (6 lines) in 
+
+
+```
+
+```
+The handoffs now document the stop-before-wake guarantee and the intentionally unfinished child-routing/MCP/Windows gates. I’m rerunning the full focused suite once more against this final state; evaluation and live provider/MCP calls remain untouched.
+
+Ran terminal command:  PYTHONDONTWRITEBYTECODE=1 python test_store.py && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_bash.py && PYTHONDONTWRITEBYTECODE=1 python test_monitor.py && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py && PYTHONDONTWRITEBYTECODE=1 python test_ui.py && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_execute.py && PYTHONDONTWRITEBYTECODE=1 python test_streaming_executor.py && PYTHONDONTWRITEBYTECODE=1 python test_task_scheduler.py && PYTHONDONTWRITEBYTECODE=1 python test_task_query_integration.py && PYTHONDONTWRITEBYTECODE=1 python test_imports.py
+
+The final focused suite passes across Store, manager, Bash, Monitor, controls, both UIs, Task workers/scheduler, executor, and imports. I’m doing one last diagnostics/diff check and confirming no stale “exactly once” claim remains in the active handoff.
+
+Ran terminal command:  git -C .. diff --check -- memory/plan_mode.md memory/schema-manager-overview.md 'schema manger/background_tasks.py' 'schema manger/store.py' 'schema manger/agent_tasks.py' 'schema manger/execute.py' 'schema manger/tool.py' 'schema manger/chainlit_app.py' 'schema manger/ui.py' 'schema manger/tools/bash.py' 'schema manger/tools/monitor.py' 'schema manger/tools/task_control.py' 'schema manger/test_store.py' 'schema manger/test_background_tasks.py' 'schema manger/test_bash.py' 'schema manger/test_monitor.py' 'schema manger/test_ui.py' 'schema manger/test_agent_tasks.py' 'schema manger/test_task_control.py' && git -C .. status --short -- memory/plan_mode.md memory/schema-manager-overview.md 'schema manger/background_tasks.py' 'schema manger/store.py' 'schema manger/agent_tasks.py' 'schema manger/execute.py' 'schema manger/tool.py' 'schema manger/chainlit_app.py' 'schema manger/ui.py' 'schema manger/tools/bash.py' 'schema manger/tools/monitor.py' 'schema manger/tools/task_control.py' 'schema manger/test_store.py' 'schema manger/test_background_tasks.py' 'schema manger/test_bash.py' 'schema manger/test_monitor.py' 'schema manger/test_ui.py' 'schema manger/test_agent_tasks.py' 'schema manger/test_task_control.py' && git -C .. diff --stat -- memory/plan_mode.md memory/schema-manager-overview.md 'schema manger/background_tasks.py' 'schema manger/store.py' 'schema manger/agent_tasks.py' 'schema manger/execute.py' 'schema manger/tool.py' 'schema manger/chainlit_app.py' 'schema manger/ui.py' 'schema manger/tools/bash.py' 'schema manger/tools/monitor.py' 'schema manger/tools/task_control.py' 'schema manger/test_store.py' 'schema manger/test_background_tasks.py' 'schema manger/test_bash.py' 'schema manger/test_monitor.py' 'schema manger/test_ui.py' 'schema manger/test_agent_tasks.py' 'schema manger/test_task_control.py'
+
+Checked , , , , , , , , , , , , , , , , , , , no problems found
+
+Searched for regex `exactly-once event delivery|exactly-once wake semantics|does not guarantee exactly-once|MCP calls remain foreground|owner-to-wakeable-ancestor` (`**/memory/{schema-manager-overview.md,plan_mode.md}`), 2 results
+
+Completed: *Map persistence and lifecycle hooks* (1/7)
+
+Updated todo list
+
+Implemented the supported process/Monitor work and updated `plan_mode.md` and `schema-manager-overview.md`.
+
+The wake path now persists prompts, event receipts, and source acknowledgements in one SQLite transaction. Per-handle sequences and cursors deduplicate replays and detect gaps; interrupted turns are surfaced, never automatically replayed. Bash and Monitor launches are idempotent by tool-call ID, with changed arguments rejected. Terminal causes and cancellation states are recorded, duplicate stops are safe, and stopping a Monitor suppresses unclaimed wakes. A six-wake-per-owner-per-minute budget defers excess prompts for review. Worker ancestry and policy metadata are stored, and `TaskList(include_children=true)` provides read-only descendant visibility. Workers still do not get Bash or Monitor.
+
+The final focused ripple suite passed: Store, background tasks, Bash, Monitor, task controls, Textual UI, Task workers/scheduler, executor, query integration, and imports. Diagnostics and `git diff --check` are clean. I did not run the full project suite.
+
+**Still open:** parent-to-wakeable-ancestor routing and descendant stop control; cross-crash idempotency for arbitrary agent-turn side effects; Windows process-tree verification; and MCP Tasks backgrounding. The installed MCP SDK exposes no Tasks client API, so MCP calls remain foreground. No live model or MCP calls were made.
+
+Made changes.
