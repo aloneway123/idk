@@ -1,8 +1,20 @@
 # Schema Manager Current State
 
-Last updated: 2026-11-25. This snapshot is the source of truth for the current working tree; older roadmap notes below are historical and may be superseded.
+Last updated: 2026-11-27. This snapshot is the source of truth for the current working tree; older roadmap notes below are historical and may be superseded.
 
-## Current Session Handoff (2026-11-22)
+## Current Handoff (2026-11-27)
+
+The active work is the process-handle reliability track in `memory/plan_mode.md`. Keep live model calls, live MCP connections, benchmark evaluation, and Phase 0 command checks deferred.
+
+- **Wake delivery:** deterministic per-handle event IDs, transactional wake persistence/receipts/source acknowledgement, high-water cursors with gap visibility, interrupted-turn surfacing, launch idempotency, terminal causes, and per-owner wake budgets are implemented. The guarantee is at-least-once delivery with effectively-once consumer action, not exactly-once execution. A generic side-effect journal refuses replay of the same non-read-only tool call ID; it cannot transact arbitrary external effects.
+- **Ownership/cancellation:** process records carry owner, ancestry, turn, Task run, policy, and cause. Parent descendant listing/stopping/forgetting is scope-checked. Task workers receive Bash only with `TaskSpec.sandboxed_bash`, which runs against a disposable copy of 1-100 declared non-credential files (32 MiB max), with network disabled, environment cleared, and resource limits; writes never reach the project. Background Bash further requires `TaskSpec.adopt_handles`, is capped at six handles, 120 seconds each, and 10 MiB output. Worker exit cancels handles by default; opted-in handles have 120 seconds for approved `TaskAdopt`, otherwise they stop. Adoption never changes the sandbox. Worker nesting is capped at one. Monitor and MCP remain unavailable to workers.
+- **MCP Tasks:** only servers advertising `tools/call` task support use the background path. Parent approval remains required and each handle stores the approved descriptor hash. Task IDs, TTL/expiry, status, deadlines, and bounded untrusted output files are persisted; the connection owner handles poll/fetch/cancel, task-status notifications wake polling, manual disconnect and restart recovery reconnect eligible tasks, and session 404 retries reinitialize once for status/result/cancel but never replay task creation. The installed Streamable HTTP SDK resumes SSE streams with `Last-Event-ID`. Expired/unrecoverable tasks are surfaced as orphaned. Non-Tasks foreground calls time out and send best-effort `notifications/cancelled`; the server may continue executing.
+- **Evidence and limits:** offline tests cover capability gating, call-to-handle flow, completion, cancellation, reconnect/restart, TTL, status notifications, HTTP-404 recovery logic, foreground timeout cancellation, sandbox isolation, quotas, adoption grace, and parent stop/forget. No live MCP server was connected, so configured-server capability and wire-level interoperability are unverified. Windows process-tree termination remains unrun-tested.
+- **Still unverified:** local full Streamable HTTP protocol-server recovery and Windows process-tree behavior. Keep live provider/MCP calls, evaluation, and Phase 0 command checks disabled as requested.
+
+## Prior Session Notes (2026-11-22)
+
+The notes in this section are historical snapshots and may contain status that was superseded later. Use the Nov 27 Current Handoff above as authoritative for process ownership, wake routing, cancellation, and MCP Tasks.
 
 The current objective is a provider-agnostic Pyramid for one local coding agent. Keep single-agent execution as a first-class path. Do not run another live model/benchmark call unless the user explicitly requests it. Learned routing, speculation, and benchmark-based promotion remain evidence-gated; a single live case cannot establish comparative quality or efficiency.
 
@@ -106,7 +118,7 @@ python phase0_runner.py finalize --report path/to/report.json --reviews path/to/
 
 The finalized report is written as `report-reviewed.json`. Run `python phase0_eval.py --dataset path/to/dataset.json --report path/to/report-reviewed.json` to calculate quality, latency, token-efficiency, and legacy cost metrics. Costs remain null unless actual prices are supplied; command acceptance checks are intentionally unsupported without an OS-level sandbox.
 
-## Next Work
+## Pyramid Next Work (evaluation remains deferred)
 1. Calibrate the explicit integrator workflow and, if the scheduler commit protocol changes, add a process-kill test for interruption during a multi-file replacement. Current offline coverage checks complete hash-matched recovery, partial-write refusal, corrupt manifests, and recovery-depth limits; recovery remains review-gated and never replays a worker automatically.
 2. Calibrate aggregate token/provider-attempt estimates and live verifier quality. Keep verifier opt-in until its false-accept/reject behavior is measured.
 3. Keep multi-file code DAGs opt-in while validating the explicit integrator flow on representative integration cases; leases remain process-local even though writable Git tasks use detached worktrees.

@@ -923,7 +923,7 @@ class Store:
         if not isinstance(task_id, str) or not task_id or len(task_id) > 64:
             raise ValueError("Process task ID must contain 1-64 characters")
         if status not in {
-            "queued", "running", "completed", "failed", "timed_out",
+            "queued", "running", "awaiting_adoption", "completed", "failed", "timed_out",
             "cancel_requested", "cancelling", "cancelled", "cancel_failed",
             "orphaned",
         }:

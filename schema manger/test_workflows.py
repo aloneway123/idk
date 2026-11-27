@@ -4,6 +4,7 @@ import os
 import subprocess
 import tempfile
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from execute import execute_tool
 from registry import clear, register
@@ -15,7 +16,9 @@ from os_sandbox import (
     MAX_SANDBOX_FILE_BYTES,
     MAX_SANDBOX_OPEN_FILES,
     MAX_SANDBOX_PROCESSES,
+    build_task_sandbox_command,
     build_readonly_sandbox_command,
+    materialize_task_sandbox,
 )
 from tools.bash import BashTool
 from tools.read import ReadTool
@@ -191,6 +194,50 @@ async def main() -> None:
         assert observed_limits["CPU"] == (
             MAX_SANDBOX_CPU_SECONDS, MAX_SANDBOX_CPU_SECONDS,
         )
+
+        task_scope = SimpleNamespace(
+            project_root=root,
+            read_paths=frozenset({first_path}),
+            write_paths=frozenset({first_path}),
+            execution_path=lambda _tool, path: path,
+        )
+        task_workspace = materialize_task_sandbox(task_scope)
+        try:
+            isolated_write = subprocess.run(
+                build_task_sandbox_command(
+                    task_workspace.name,
+                    'printf changed > "$WORKFLOW_ROOT/alpha.txt"; '
+                    'cat "$WORKFLOW_ROOT/alpha.txt"',
+                ),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            assert isolated_write.stdout == "changed"
+            assert open(first_path, encoding="utf-8").read() == "alpha facts"
+            host_read = subprocess.run(
+                build_task_sandbox_command(task_workspace.name, "cat /etc/passwd"),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            assert host_read.returncode != 0
+            assert "root:" not in host_read.stdout
+        finally:
+            task_workspace.cleanup()
+        credential_scope = SimpleNamespace(
+            project_root=root,
+            read_paths=frozenset({os.path.join(root, ".env.local")}),
+            write_paths=frozenset(),
+            execution_path=lambda _tool, path: path,
+        )
+        try:
+            materialize_task_sandbox(credential_scope)
+            raise AssertionError("credential-like Task input must be rejected")
+        except ValueError as error:
+            assert "Credential-like" in str(error)
 
         owner_context = make_context(root, store, "owner-session", "query-1")
         proposal_permission = await WorkflowProposeTool.check_permissions(

@@ -42,6 +42,30 @@ def make_context(root: str) -> ToolUseContext:
 
 async def main():
     with tempfile.TemporaryDirectory() as root:
+        assert TaskSpec(
+            id="sandbox-disabled",
+            instruction="Use only the normal worker tools",
+        ).sandboxed_bash is False
+        try:
+            TaskSpec(
+                id="sandbox-no-manifest",
+                instruction="Run a command without inputs",
+                sandboxed_bash=True,
+            )
+            raise AssertionError("sandboxed Bash must require a declared file manifest")
+        except ValueError as error:
+            assert "declared read_files or write_files" in str(error)
+        try:
+            TaskSpec(
+                id="sandbox-secret",
+                instruction="Inspect a secret",
+                read_files=[".env.local"],
+                sandboxed_bash=True,
+            )
+            raise AssertionError("sandboxed Bash must reject credential-like inputs")
+        except ValueError as error:
+            assert "credential-like" in str(error)
+
         small_estimate = {
             "estimated_steps": 3,
             "sequential_dependency": False,
@@ -69,12 +93,18 @@ async def main():
         first_path = os.path.join(root, "first.py")
         second_path = os.path.join(root, "second.py")
         output_path = os.path.join(root, "combined.py")
+        with open(first_path, "w", encoding="utf-8") as source:
+            source.write("first source")
+        with open(second_path, "w", encoding="utf-8") as source:
+            source.write("second source")
         started = 0
         active_readers = 0
         active_writers = 0
         read_barrier = asyncio.Event()
         prompts: dict[str, str] = {}
         worker_tools: dict[str, frozenset[str]] = {}
+        worker_sandbox_roots: dict[str, str] = {}
+        adoptable_handle_ids: dict[str, str] = {}
         worker_models: dict[str, str] = {}
         worker_model_attempts: dict[str, list[str]] = {}
         verifier_models: dict[str, str] = {}
@@ -331,6 +361,31 @@ async def main():
                 return
 
             if task_id in ("first", "second"):
+                if task_id == "first":
+                    assert "Bash" in worker.allowed_tool_names
+                    assert worker.task_handle_adoption_allowed is True
+                    assert "TaskAdopt" not in worker.allowed_tool_names
+                    worker_sandbox_roots[task_id] = worker.task_sandbox_root
+                    assert os.path.isfile(os.path.join(
+                        worker.task_sandbox_root, os.path.basename(first_path),
+                    ))
+                    assert "Monitor" not in worker.allowed_tool_names
+                    assert not os.path.exists(os.path.join(
+                        worker.task_sandbox_root, ".env",
+                    ))
+                    from background_tasks import get_background_task_manager
+                    from os_sandbox import materialize_task_sandbox
+
+                    handle_workspace = materialize_task_sandbox(worker.file_scope)
+                    handle_manager = get_background_task_manager(worker)
+                    handle = await handle_manager.start(
+                        "sleep 60",
+                        timeout_ms=60_000,
+                        sandbox_root=handle_workspace.name,
+                        sandbox_workspace=handle_workspace,
+                        allow_adoption=True,
+                    )
+                    adoptable_handle_ids[task_id] = handle["task_id"]
                 active_readers += 1
                 started += 1
                 if started == 2:
@@ -410,6 +465,8 @@ async def main():
                     {
                         "id": "first", "instruction": "Inspect first",
                         "read_files": [first_path], "tier_hint": "T1",
+                        "sandboxed_bash": True,
+                        "adopt_handles": True,
                     },
                     {
                         "id": "second", "instruction": "Inspect second",
@@ -521,10 +578,12 @@ async def main():
         assert all(event["type"] == "task_lifecycle" for event in stored_events)
         assert all(event["schema_version"] == "1.0" for event in stored_events)
         assert all(event["run_id"] == result.data["run_id"] for event in stored_events)
-        combine_started = next(
+        combine_started_events = [
             event for event in stored_events
             if event["task_id"] == "combine" and event["status"] == "started"
-        )
+        ]
+        assert combine_started_events, result.data
+        combine_started = combine_started_events[0]
         combine_finished = next(
             event for event in stored_events
             if event["task_id"] == "combine" and event["status"] == "succeeded"
@@ -539,6 +598,17 @@ async def main():
             "succeeded", "succeeded", "succeeded", "failed", "failed",
             "failed", "failed", "succeeded",
         ]
+        first_outcome = next(outcome for outcome in outcomes if outcome["id"] == "first")
+        assert adoptable_handle_ids["first"] in first_outcome["diagnostics"]
+        child_managers = [
+            manager for manager in parent_context._background_task_managers.values()
+            if manager.owner_agent_id == "first"
+        ]
+        assert len(child_managers) == 1
+        await child_managers[0].stop(
+            adoptable_handle_ids["first"], owner_agent_id="first",
+        )
+        await child_managers[0].close()
         assert "first output" in prompts["combine"]
         assert "second output" in prompts["combine"]
         assert "Both source files use UTF-8" in prompts["combine"]
@@ -547,8 +617,10 @@ async def main():
         assert worker_tools["first"] == frozenset({
             "Read", "Grep", "Glob", "GetEditContext", "FindReferences",
             "RepoMap", "FindCallers", "FindCallees", "PyrightReferences",
-            "FindImports", "PyrightDefinition", "AstGrep",
+            "FindImports", "PyrightDefinition", "AstGrep", "Bash",
         })
+        assert not os.path.exists(worker_sandbox_roots["first"])
+        assert "Bash" not in worker_tools["second"]
         assert "Task" not in worker_tools["combine"]
         assert worker_models["first"] == resolve_task_model(1, "T1")
         assert worker_models["second"] == "test/parent-fallback"

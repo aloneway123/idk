@@ -97,6 +97,20 @@ class TaskSpec(BaseModel):
     needs: list[str] = Field(default_factory=list)
     read_files: list[str] = Field(default_factory=list)
     write_files: list[str] = Field(default_factory=list)
+    sandboxed_bash: bool = Field(
+        default=False,
+        description=(
+            "Allow foreground Bash only inside a no-network disposable snapshot of "
+            "declared non-credential files. The snapshot is never committed."
+        ),
+    )
+    adopt_handles: bool = Field(
+        default=False,
+        description=(
+            "Permit the parent to adopt a sandboxed background Bash handle after "
+            "this worker exits. The parent must still explicitly call TaskAdopt."
+        ),
+    )
     assumptions: list[str] = Field(
         default_factory=list,
         max_length=20,
@@ -170,6 +184,20 @@ class TaskSpec(BaseModel):
         if len(values) != len(set(values)):
             raise ValueError("list values must be unique")
         return values
+
+    @model_validator(mode="after")
+    def _validate_sandboxed_bash(self) -> "TaskSpec":
+        if self.sandboxed_bash:
+            declared_paths = self.read_files + self.write_files
+            if not declared_paths:
+                raise ValueError("Sandboxed Bash requires declared read_files or write_files")
+            from os_sandbox import is_credential_like_path
+
+            if any(is_credential_like_path(path) for path in declared_paths):
+                raise ValueError("Sandboxed Bash cannot receive credential-like files")
+        if self.adopt_handles and not self.sandboxed_bash:
+            raise ValueError("Handle adoption requires sandboxed_bash")
+        return self
 
 
 class TaskExpansionRequest(BaseModel):

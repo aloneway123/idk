@@ -10,6 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable
+from datetime import datetime, timezone
 
 import websockets
 
@@ -23,6 +24,11 @@ DEFAULT_TASK_RETENTION_DAYS = 30
 MAX_TASK_RETENTION_DAYS = 3_650
 MAX_TASK_OUTPUT_BYTES = 50 * 1024 * 1024
 MAX_SESSION_TASK_OUTPUT_BYTES = 200 * 1024 * 1024
+MAX_CHILD_BACKGROUND_TASKS = 6
+MAX_CHILD_BACKGROUND_TIMEOUT_MS = 120_000
+MAX_CHILD_BACKGROUND_OUTPUT_BYTES = 10 * 1024 * 1024
+CHILD_HANDLE_ADOPTION_GRACE_SECONDS = 120
+MAX_TASK_AGENT_DEPTH = 1
 MAX_MONITOR_EVENT_BYTES = 8 * 1024
 MAX_MONITOR_FRAME_BYTES = 1024 * 1024
 MAX_MONITOR_EVENTS_PER_SECOND = 20
@@ -51,6 +57,25 @@ def process_tool_idempotency_key(context: Any, operation: str) -> str | None:
     ).hexdigest()
 
 
+def _remote_task_expiry(remote_task: Any) -> float | None:
+    ttl_ms = getattr(remote_task, "ttl", None)
+    if not isinstance(ttl_ms, int):
+        return None
+    created_at = getattr(remote_task, "createdAt", None)
+    if isinstance(created_at, str):
+        try:
+            created_at = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        except ValueError:
+            created_at = None
+    if isinstance(created_at, datetime):
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        created_at_seconds = created_at.timestamp()
+    else:
+        created_at_seconds = time.time()
+    return created_at_seconds + max(0, ttl_ms) / 1000
+
+
 class BackgroundTaskError(ValueError):
     """A task request cannot be run or controlled in this context."""
 
@@ -77,6 +102,8 @@ class BackgroundTaskManager:
         max_active: int = MAX_ACTIVE_TASKS,
         max_output_bytes: int = MAX_TASK_OUTPUT_BYTES,
         max_session_output_bytes: int = MAX_SESSION_TASK_OUTPUT_BYTES,
+        max_task_timeout_ms: int = MAX_TASK_TIMEOUT_MS,
+        require_sandboxed_start: bool = False,
     ) -> None:
         if not session_id:
             raise ValueError("Background tasks require a session ID")
@@ -96,6 +123,8 @@ class BackgroundTaskManager:
         self.max_active = max_active
         self.max_output_bytes = max_output_bytes
         self.max_session_output_bytes = max_session_output_bytes
+        self.max_task_timeout_ms = max_task_timeout_ms
+        self.require_sandboxed_start = require_sandboxed_start
         self._records: dict[str, dict[str, Any]] = {}
         self._processes: dict[str, asyncio.subprocess.Process] = {}
         self._watchers: dict[str, asyncio.Task] = {}
@@ -107,6 +136,9 @@ class BackgroundTaskManager:
         self._cancel_causes: dict[str, str] = {}
         self._cancel_locks: dict[str, asyncio.Lock] = {}
         self._remote_task_callbacks: dict[str, dict[str, Any]] = {}
+        self._remote_cancel_failed: set[str] = set()
+        self._sandbox_workspaces: dict[str, Any] = {}
+        self._adoption_watchers: dict[str, asyncio.Task] = {}
         self._monitor_event_cursor = 0
         self._monitor_event_page: set[str] = set()
         self._closed = False
@@ -123,15 +155,34 @@ class BackgroundTaskManager:
                 continue
             loaded = dict(record)
             if loaded.get("status") in {
-                "queued", "running", "cancel_requested", "cancelling",
+                "queued", "running", "awaiting_adoption",
+                "cancel_requested", "cancelling",
                 "cancel_failed",
             }:
-                loaded.update(
-                    status="orphaned",
-                    error="Process ownership could not be verified after restart.",
-                    terminal_cause="crash",
-                    ended_at=time.time(),
-                )
+                if loaded.get("type") == "remote_mcp" and loaded.get("remote_task_id"):
+                    expires_at = loaded.get("remote_expires_at")
+                    expired = (
+                        isinstance(expires_at, (int, float))
+                        and time.time() >= expires_at
+                    )
+                    loaded.update(
+                        status="orphaned",
+                        error=(
+                            "Remote MCP task retention expired before restart recovery."
+                            if expired else
+                            "Remote MCP task is awaiting reconnection for status recovery."
+                        ),
+                        terminal_cause="crash",
+                        ended_at=time.time() if expired else None,
+                        remote_recoverable=not expired,
+                    )
+                else:
+                    loaded.update(
+                        status="orphaned",
+                        error="Process ownership could not be verified after restart.",
+                        terminal_cause="crash",
+                        ended_at=time.time(),
+                    )
                 self.store.save_process_task(
                     self.session_id, self.project_root, loaded,
                 )
@@ -226,7 +277,8 @@ class BackgroundTaskManager:
         total = sum(self._pending_output_reservations.values())
         for record in self._records.values():
             if record.get("status") in {
-                "queued", "running", "cancel_requested", "cancelling",
+                "queued", "running", "awaiting_adoption",
+                "cancel_requested", "cancelling",
                 "cancel_failed",
             }:
                 total += int(record.get("output_limit", self.max_output_bytes))
@@ -290,7 +342,9 @@ class BackgroundTaskManager:
             "pid", "started_at", "ended_at", "deadline", "exit_code",
             "error", "output_file", "output_bytes", "output_truncated",
             "completion_event_id", "completion_delivered",
-            "completion_acknowledged", "terminal_cause",
+            "completion_acknowledged", "terminal_cause", "sandboxed",
+            "adoption_allowed", "awaiting_adoption", "adopted_by_agent_id",
+            "adopted", "adoption_deadline", "adopted_at",
         )
         return {key: record.get(key) for key in fields}
 
@@ -307,6 +361,9 @@ class BackgroundTaskManager:
         notify_completion: bool = True,
         idempotency_key: str | None = None,
         policy_id: str | None = None,
+        sandbox_root: str | None = None,
+        sandbox_workspace: Any = None,
+        allow_adoption: bool = False,
     ) -> dict[str, Any]:
         if self._closed:
             raise BackgroundTaskError("This task manager is shutting down")
@@ -316,7 +373,22 @@ class BackgroundTaskManager:
         if task_type not in {"local_bash", "monitor"}:
             raise BackgroundTaskError("Unsupported background task type")
         timeout = timeout_ms or DEFAULT_TASK_TIMEOUT_MS
-        timeout_limit = MAX_MONITOR_TIMEOUT_MS if task_type == "monitor" else MAX_TASK_TIMEOUT_MS
+        timeout_limit = (
+            MAX_MONITOR_TIMEOUT_MS
+            if task_type == "monitor"
+            else min(MAX_TASK_TIMEOUT_MS, self.max_task_timeout_ms)
+        )
+        if sandbox_root is not None and task_type != "local_bash":
+            raise BackgroundTaskError("Only sandboxed Bash may use a Task workspace")
+        if self.require_sandboxed_start and (
+            sandbox_root is None or not allow_adoption
+        ):
+            raise BackgroundTaskError(
+                "Task workers may launch background handles only from an explicitly "
+                "adoption-enabled sandboxed Bash Task",
+            )
+        if allow_adoption and sandbox_root is None:
+            raise BackgroundTaskError("Handle adoption requires sandboxed Bash")
         if not isinstance(timeout, int) or timeout < 1 or timeout > timeout_limit:
             raise BackgroundTaskError(
                 f"Background timeout must be between 1 and {timeout_limit} ms",
@@ -327,6 +399,7 @@ class BackgroundTaskManager:
             [
                 task_type, command, timeout, description, owner_agent_id,
                 background_visible, notify_completion, policy_id or self.policy_id,
+                sandbox_root is not None, allow_adoption,
             ],
             ensure_ascii=True,
             separators=(",", ":"),
@@ -346,7 +419,8 @@ class BackgroundTaskManager:
                     return self._public_record(existing)
         active_count = sum(
             record.get("status") in {
-                "queued", "running", "cancel_requested", "cancelling",
+                "queued", "running", "awaiting_adoption",
+                "cancel_requested", "cancelling",
                 "cancel_failed",
             }
             for record in self._records.values()
@@ -398,6 +472,12 @@ class BackgroundTaskManager:
             "terminal_cause": None,
             "background_visible": background_visible,
             "notify_completion": notify_completion,
+            "sandboxed": sandbox_root is not None,
+            "adoption_allowed": allow_adoption,
+            "awaiting_adoption": False,
+            "adopted": False,
+            "adopted_by_agent_id": None,
+            "adoption_deadline": None,
         }
         if idempotency_key:
             claim_process = getattr(self.store, "claim_process_task", None)
@@ -445,14 +525,26 @@ class BackgroundTaskManager:
         if os.name == "nt":
             process_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         try:
-            process = await asyncio.create_subprocess_shell(
-                command,
-                cwd=self.project_root,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                start_new_session=(os.name == "posix"),
-                **process_options,
-            )
+            if sandbox_root is not None:
+                from os_sandbox import build_task_sandbox_command
+
+                process = await asyncio.create_subprocess_exec(
+                    *build_task_sandbox_command(sandbox_root, command),
+                    cwd=self.project_root,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    start_new_session=(os.name == "posix"),
+                    **process_options,
+                )
+            else:
+                process = await asyncio.create_subprocess_shell(
+                    command,
+                    cwd=self.project_root,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    start_new_session=(os.name == "posix"),
+                    **process_options,
+                )
         except (OSError, RuntimeError, ValueError) as error:
             self._pending_output_reservations.pop(task_id, None)
             record.update(
@@ -474,6 +566,8 @@ class BackgroundTaskManager:
             process_started_at=time.time(),
             deadline=time.time() + timeout_seconds,
         )
+        if sandbox_workspace is not None:
+            self._sandbox_workspaces[task_id] = sandbox_workspace
         try:
             self._save(record)
         except Exception:
@@ -537,7 +631,8 @@ class BackgroundTaskManager:
                     return self._public_record(existing)
         if sum(
             record.get("status") in {
-                "queued", "running", "cancel_requested", "cancelling",
+                "queued", "running", "awaiting_adoption",
+                "cancel_requested", "cancelling",
                 "cancel_failed",
             }
             for record in self._records.values()
@@ -651,6 +746,7 @@ class BackgroundTaskManager:
         *,
         server_name: str,
         remote_tool_name: str,
+        descriptor_hash: str | None = None,
         description: str,
         timeout_ms: int,
         owner_agent_id: str | None,
@@ -661,6 +757,7 @@ class BackgroundTaskManager:
         fetch_result: Callable[[str], Any],
         cancel_task: Callable[[str], Any],
         result_to_text: Callable[[Any], str],
+        wait_status: Callable[[str, float], Any] | None = None,
         release_task: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         if self._closed:
@@ -684,7 +781,8 @@ class BackgroundTaskManager:
                 return self._public_record(existing)
         active_count = sum(
             record.get("status") in {
-                "queued", "running", "cancel_requested", "cancelling",
+                "queued", "running", "awaiting_adoption",
+                "cancel_requested", "cancelling",
                 "cancel_failed",
             }
             for record in self._records.values()
@@ -716,9 +814,11 @@ class BackgroundTaskManager:
             "idempotency_key": idempotency_key,
             "server_name": server_name,
             "remote_tool_name": remote_tool_name,
+            "descriptor_hash": descriptor_hash,
             "remote_task_id": None,
             "remote_status": None,
             "remote_ttl": None,
+            "remote_expires_at": None,
             "remote_poll_interval_ms": None,
             "pid": None,
             "started_at": time.time(),
@@ -787,6 +887,7 @@ class BackgroundTaskManager:
             remote_task_id=remote_task_id,
             remote_status=str(getattr(remote_task, "status", "working")),
             remote_ttl=getattr(remote_task, "ttl", None),
+            remote_expires_at=_remote_task_expiry(remote_task),
             remote_poll_interval_ms=getattr(remote_task, "pollInterval", None),
             deadline=time.time() + timeout_ms / 1000,
         )
@@ -795,6 +896,7 @@ class BackgroundTaskManager:
             "poll": poll_task,
             "fetch": fetch_result,
             "cancel": cancel_task,
+            "wait_status": wait_status,
             "result_to_text": result_to_text,
             "release": release_task,
         }
@@ -929,13 +1031,30 @@ class BackgroundTaskManager:
                     except Exception:
                         pass
                     break
-                remote = await callbacks["poll"](record["remote_task_id"])
+                remote_expires_at = record.get("remote_expires_at")
+                if (
+                    isinstance(remote_expires_at, (int, float))
+                    and time.time() >= remote_expires_at
+                ):
+                    status = "orphaned"
+                    error = "Remote MCP task retention expired before its result was recovered."
+                    terminal_cause = "crash"
+                    try:
+                        await callbacks["cancel"](record["remote_task_id"])
+                    except Exception:
+                        pass
+                    break
+                remote = await self._remote_request_with_retries(
+                    callbacks["poll"], record["remote_task_id"],
+                )
                 remote_status = str(getattr(remote, "status", "unknown"))
                 record["remote_status"] = remote_status
                 self._save(record)
                 if remote_status in {"completed", "failed", "cancelled"}:
                     if remote_status == "completed":
-                        result = await callbacks["fetch"](record["remote_task_id"])
+                        result = await self._remote_request_with_retries(
+                            callbacks["fetch"], record["remote_task_id"],
+                        )
                         output = str(callbacks["result_to_text"](result))
                         encoded = output.encode("utf-8", errors="replace")
                         output_limit = int(record.get("output_limit", self.max_output_bytes))
@@ -950,7 +1069,9 @@ class BackgroundTaskManager:
                         error = "MCP task returned an error result." if status == "failed" else None
                     elif remote_status == "cancelled":
                         status = "cancelled"
-                        terminal_cause = self._cancel_causes.get(task_id, "user_stop")
+                        terminal_cause = self._cancel_causes.get(
+                            task_id, "remote_cancelled",
+                        )
                     else:
                         status = "failed"
                         terminal_cause = "crash"
@@ -958,15 +1079,29 @@ class BackgroundTaskManager:
                     break
                 poll_ms = getattr(remote, "pollInterval", None)
                 interval = 1.0 if not isinstance(poll_ms, int) else poll_ms / 1000
-                await asyncio.sleep(max(0.25, min(interval, 30)))
+                interval = max(0.25, min(interval, 30))
+                wait_status = callbacks.get("wait_status")
+                if callable(wait_status):
+                    await wait_status(record["remote_task_id"], interval)
+                else:
+                    await asyncio.sleep(interval)
         except asyncio.CancelledError:
-            status = "cancelled"
-            terminal_cause = self._cancel_causes.get(task_id, "user_stop")
-            error = None
+            if task_id in self._remote_cancel_failed:
+                status = "cancel_failed"
+                terminal_cause = self._cancel_causes.get(task_id, "owner_ended")
+                error = "Remote MCP server did not confirm cancellation."
+            else:
+                status = "cancelled"
+                terminal_cause = self._cancel_causes.get(task_id, "user_stop")
+                error = None
         except Exception as exception:
-            status = "failed"
+            status = "orphaned"
             terminal_cause = "crash"
-            error = f"Remote MCP task polling failed: {type(exception).__name__}."
+            error = f"Remote MCP task could not be recovered: {type(exception).__name__}."
+            expires_at = record.get("remote_expires_at")
+            record["remote_recoverable"] = not (
+                isinstance(expires_at, (int, float)) and time.time() >= expires_at
+            )
         finally:
             cancelled = task_id in self._cancel_requested
             if cancelled and status not in {"cancelled", "cancel_failed"}:
@@ -979,7 +1114,10 @@ class BackgroundTaskManager:
                 ended_at=time.time(),
                 error=error,
                 terminal_cause=terminal_cause,
-                completion_suppressed=cancelled or self._closed or status == "cancel_failed",
+                completion_suppressed=(
+                    cancelled or self._closed
+                    or status in {"cancelled", "cancel_failed"}
+                ),
             )
             self._save(record)
             self._watchers.pop(task_id, None)
@@ -992,8 +1130,76 @@ class BackgroundTaskManager:
                     pass
             self._cancel_requested.discard(task_id)
             self._cancel_causes.pop(task_id, None)
+            self._remote_cancel_failed.discard(task_id)
             if not record["completion_suppressed"]:
                 self._notify_completion(record)
+
+    @staticmethod
+    async def _remote_request_with_retries(
+        request: Callable[[str], Any],
+        remote_task_id: str,
+    ) -> Any:
+        for attempt in range(3):
+            try:
+                return await request(remote_task_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.25 * (attempt + 1))
+
+    def recover_remote_mcp_tasks(
+        self,
+        server_name: str,
+        *,
+        poll_task: Callable[[str], Any],
+        fetch_result: Callable[[str], Any],
+        cancel_task: Callable[[str], Any],
+        result_to_text: Callable[[Any], str],
+        wait_status: Callable[[str, float], Any] | None = None,
+        release_task: Callable[[str], None] | None = None,
+    ) -> int:
+        recovered = 0
+        for task_id, record in self._records.items():
+            if (
+                record.get("type") != "remote_mcp"
+                or record.get("server_name") != server_name
+                or record.get("status") != "orphaned"
+                or not record.get("remote_recoverable")
+                or not record.get("remote_task_id")
+            ):
+                continue
+            expires_at = record.get("remote_expires_at")
+            if isinstance(expires_at, (int, float)) and time.time() >= expires_at:
+                record.update(
+                    remote_recoverable=False,
+                    error="Remote MCP task retention expired before status recovery.",
+                    ended_at=time.time(),
+                )
+                self._save(record)
+                continue
+            record.update(
+                status="running",
+                error=None,
+                ended_at=None,
+                remote_recoverable=False,
+            )
+            self._remote_task_callbacks[task_id] = {
+                "poll": poll_task,
+                "fetch": fetch_result,
+                "cancel": cancel_task,
+                "wait_status": wait_status,
+                "result_to_text": result_to_text,
+                "release": release_task,
+            }
+            self._save(record)
+            self._watchers[task_id] = asyncio.create_task(
+                self._watch_remote_mcp_task(task_id),
+                name=f"background-remote-mcp-{task_id}",
+            )
+            recovered += 1
+        return recovered
 
     async def _watch(
         self,
@@ -1040,6 +1246,9 @@ class BackgroundTaskManager:
             self._watchers.pop(task_id, None)
             self._output_callbacks.pop(task_id, None)
             self._output_event_stats.pop(task_id, None)
+            workspace = self._sandbox_workspaces.pop(task_id, None)
+            if workspace is not None:
+                workspace.cleanup()
 
         cancelled = task_id in self._cancel_requested
         if cancelled:
@@ -1154,12 +1363,97 @@ class BackgroundTaskManager:
         self._save(record)
         if (
             record.get("status") not in {
-                "queued", "running", "cancel_requested", "cancelling",
+                "queued", "running", "awaiting_adoption",
+                "cancel_requested", "cancelling",
                 "cancel_failed",
             }
             and not record.get("completion_acknowledged")
         ):
             self._notify_completion(record)
+        return self._public_record(record)
+
+    def await_parent_adoption(self, task_id: str) -> dict[str, Any]:
+        record = self._records.get(task_id)
+        if record is None or not record.get("adoption_allowed"):
+            raise BackgroundTaskError("Parent adoption was not authorized for this handle")
+        if record.get("status") not in {
+            "queued", "running", "awaiting_adoption",
+            "cancel_requested", "cancelling",
+        }:
+            return self._public_record(record)
+        deadline = time.time() + CHILD_HANDLE_ADOPTION_GRACE_SECONDS
+        record.update(
+            status="awaiting_adoption",
+            awaiting_adoption=True,
+            adoption_deadline=deadline,
+        )
+        self._save(record)
+        previous = self._adoption_watchers.pop(task_id, None)
+        if previous is not None:
+            previous.cancel()
+        self._adoption_watchers[task_id] = asyncio.create_task(
+            self._expire_unadopted_handle(task_id, deadline),
+            name=f"background-adoption-deadline-{task_id}",
+        )
+        return self._public_record(record)
+
+    async def _expire_unadopted_handle(self, task_id: str, deadline: float) -> None:
+        try:
+            await asyncio.sleep(max(0, deadline - time.time()))
+            record = self._records.get(task_id)
+            if (
+                record is not None
+                and record.get("awaiting_adoption")
+                and not record.get("adopted")
+            ):
+                await self.stop(
+                    task_id,
+                    owner_agent_id=record.get("owner_agent_id"),
+                    terminal_cause="owner_ended",
+                )
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._adoption_watchers.pop(task_id, None)
+
+    def adopt_task(
+        self,
+        task_id: str,
+        *,
+        parent_agent_id: str | None,
+        parent_session_id: str,
+    ) -> dict[str, Any]:
+        record = self._records.get(task_id)
+        if record is None:
+            raise BackgroundTaskError("Unknown task ID")
+        if (
+            not record.get("awaiting_adoption")
+            or not record.get("adoption_allowed")
+            or record.get("parent_agent_id") != parent_agent_id
+            or record.get("parent_session_id") != parent_session_id
+        ):
+            raise BackgroundTaskError(
+                "Only the direct parent may adopt a handle explicitly authorized for adoption",
+            )
+        if record.get("status") not in {
+            "queued", "running", "awaiting_adoption",
+            "cancel_requested", "cancelling",
+        }:
+            raise BackgroundTaskError("Only an active handle can be adopted")
+        record.update(
+            status="running",
+            awaiting_adoption=False,
+            adopted=True,
+            adopted_by_agent_id=parent_agent_id,
+            adopted_at=time.time(),
+            adoption_deadline=None,
+            background_visible=True,
+            notify_completion=True,
+        )
+        self._save(record)
+        watcher = self._adoption_watchers.pop(task_id, None)
+        if watcher is not None:
+            watcher.cancel()
         return self._public_record(record)
 
     def forget(
@@ -1176,7 +1470,8 @@ class BackgroundTaskManager:
         if record.get("owner_agent_id") != owner:
             raise BackgroundTaskError("This task is owned by a different agent")
         if record.get("status") in {
-            "queued", "running", "cancel_requested", "cancelling",
+            "queued", "running", "awaiting_adoption",
+            "cancel_requested", "cancelling",
             "cancel_failed",
         }:
             raise BackgroundTaskError("Cannot forget a running background task")
@@ -1366,7 +1661,13 @@ class BackgroundTaskManager:
         ]
         records.sort(key=lambda item: item.get("started_at", 0), reverse=True)
         return [self._public_record(record) for record in records[:max(1, min(limit, 100))]]
-    async def stop(self, task_id: str, *, owner_agent_id: str | None = None) -> dict[str, Any]:
+    async def stop(
+        self,
+        task_id: str,
+        *,
+        owner_agent_id: str | None = None,
+        terminal_cause: str = "user_stop",
+    ) -> dict[str, Any]:
         record = self._records.get(task_id)
         if record is None:
             raise BackgroundTaskError("Unknown task ID")
@@ -1374,22 +1675,24 @@ class BackgroundTaskManager:
         if record.get("owner_agent_id") != owner:
             raise BackgroundTaskError("This task is owned by a different agent")
         if record.get("status") not in {
-            "queued", "running", "cancel_requested", "cancelling",
+            "queued", "running", "awaiting_adoption",
+            "cancel_requested", "cancelling",
             "cancel_failed",
         }:
             return self._public_record(record)
         lock = self._cancel_locks.setdefault(task_id, asyncio.Lock())
         async with lock:
             if record.get("status") not in {
-                "queued", "running", "cancel_requested", "cancelling",
+                "queued", "running", "awaiting_adoption",
+                "cancel_requested", "cancelling",
                 "cancel_failed",
             }:
                 return self._public_record(record)
             watcher = self._watchers.get(task_id)
             process = self._processes.get(task_id)
             self._cancel_requested.add(task_id)
-            self._cancel_causes[task_id] = "user_stop"
-            record.update(status="cancel_requested", terminal_cause="user_stop")
+            self._cancel_causes[task_id] = terminal_cause
+            record.update(status="cancel_requested", terminal_cause=terminal_cause)
             self._save(record)
             record["status"] = "cancelling"
             self._save(record)
@@ -1444,11 +1747,41 @@ class BackgroundTaskManager:
                     self._replay_monitor_events()
             return self._public_record(record)
 
-    async def close(self) -> None:
+    async def close(self, preserve_task_ids: frozenset[str] = frozenset()) -> None:
         if self._closed:
             return
-        self._closed = True
+        self._closed = not preserve_task_ids
+        for task_id, callbacks in list(self._remote_task_callbacks.items()):
+            if task_id in preserve_task_ids:
+                continue
+            record = self._records.get(task_id)
+            if record is None:
+                continue
+            self._cancel_requested.add(task_id)
+            self._cancel_causes[task_id] = "owner_ended"
+            record.update(status="cancelling", terminal_cause="owner_ended")
+            self._save(record)
+            confirmed = False
+            try:
+                result = await callbacks["cancel"](str(record.get("remote_task_id", "")))
+                confirmed = str(getattr(result, "status", "unknown")) == "cancelled"
+            except Exception:
+                pass
+            if not confirmed:
+                self._remote_cancel_failed.add(task_id)
+                record.update(
+                    status="cancel_failed",
+                    error="Remote MCP server did not confirm owner-shutdown cancellation.",
+                    completion_suppressed=True,
+                )
+                self._save(record)
+            watcher = self._watchers.get(task_id)
+            if watcher is not None and not watcher.done():
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
         for task_id, stop_event in self._monitor_stops.items():
+            if task_id in preserve_task_ids:
+                continue
             self._cancel_requested.add(task_id)
             self._cancel_causes[task_id] = "owner_ended"
             record = self._records.get(task_id)
@@ -1457,6 +1790,8 @@ class BackgroundTaskManager:
                 self._save(record)
             stop_event.set()
         for task_id, process in list(self._processes.items()):
+            if task_id in preserve_task_ids:
+                continue
             self._cancel_requested.add(task_id)
             self._cancel_causes[task_id] = "owner_ended"
             record = self._records.get(task_id)
@@ -1464,8 +1799,21 @@ class BackgroundTaskManager:
                 record.update(status="cancelling", terminal_cause="owner_ended")
                 self._save(record)
             await self._terminate(process)
-        if self._watchers:
-            await asyncio.gather(*list(self._watchers.values()), return_exceptions=True)
+        pending_watchers = [
+            watcher for task_id, watcher in self._watchers.items()
+            if task_id not in preserve_task_ids
+        ]
+        if pending_watchers:
+            await asyncio.gather(*pending_watchers, return_exceptions=True)
+        cancelled_adoption_watchers = []
+        for task_id, watcher in list(self._adoption_watchers.items()):
+            if task_id in preserve_task_ids:
+                continue
+            watcher.cancel()
+            self._adoption_watchers.pop(task_id, None)
+            cancelled_adoption_watchers.append(watcher)
+        if cancelled_adoption_watchers:
+            await asyncio.gather(*cancelled_adoption_watchers, return_exceptions=True)
 
 
 def route_process_event_to_context(
@@ -1508,6 +1856,12 @@ def get_background_task_manager(context: Any) -> BackgroundTaskManager:
         )
     canonical_root = os.path.realpath(os.path.abspath(project_root))
     owner_agent_id = getattr(context, "agent_id", None)
+    is_task_worker = getattr(context, "agent_type", None) == "task_worker"
+    owner_chain = list(getattr(context, "owner_chain", []))
+    if is_task_worker and len(owner_chain) > MAX_TASK_AGENT_DEPTH:
+        raise BackgroundTaskError(
+            f"Task worker nesting is limited to depth {MAX_TASK_AGENT_DEPTH}",
+        )
     key = (session_id, canonical_root, owner_agent_id)
     managers = getattr(context, "_background_task_managers", None)
     if managers is None:
@@ -1523,7 +1877,7 @@ def get_background_task_manager(context: Any) -> BackgroundTaskManager:
             parent_agent_id=getattr(context, "parent_agent_id", None),
             parent_session_id=getattr(context, "parent_session_id", None),
             parent_session_chain=getattr(context, "parent_session_chain", []),
-            owner_chain=getattr(context, "owner_chain", []),
+            owner_chain=owner_chain,
             task_run_id=getattr(context, "task_run_id", None),
             creating_turn_id=(
                 (getattr(context, "query_tracking", None) or {}).get("chainId")
@@ -1531,10 +1885,74 @@ def get_background_task_manager(context: Any) -> BackgroundTaskManager:
             policy_id=getattr(context, "policy_id", None),
             on_complete=getattr(context, "on_background_task_complete", None),
             on_monitor_event=getattr(context, "on_background_monitor_event", None),
+            max_active=(MAX_CHILD_BACKGROUND_TASKS if is_task_worker else MAX_ACTIVE_TASKS),
+            max_output_bytes=(
+                MAX_CHILD_BACKGROUND_OUTPUT_BYTES
+                if is_task_worker else MAX_TASK_OUTPUT_BYTES
+            ),
+            max_session_output_bytes=(
+                MAX_CHILD_BACKGROUND_OUTPUT_BYTES * 2
+                if is_task_worker else MAX_SESSION_TASK_OUTPUT_BYTES
+            ),
+            max_task_timeout_ms=(
+                MAX_CHILD_BACKGROUND_TIMEOUT_MS
+                if is_task_worker else MAX_TASK_TIMEOUT_MS
+            ),
+            require_sandboxed_start=is_task_worker,
         )
         managers[key] = manager
     context._background_task_manager = manager
     return manager
+
+
+async def close_owned_task_managers(context: Any) -> set[str]:
+    session_id = getattr(context, "session_id", None)
+    owner_agent_id = getattr(context, "agent_id", None)
+    project_root = os.path.realpath(os.path.abspath(context.project_root))
+    managers = getattr(context, "_background_task_managers", {})
+    owned = [
+        manager for manager in managers.values()
+        if (
+            manager.project_root == project_root
+            and (
+                (
+                    manager.session_id == session_id
+                    and manager.owner_agent_id == owner_agent_id
+                )
+                or (
+                    owner_agent_id is not None
+                    and owner_agent_id in manager.owner_chain
+                )
+            )
+        )
+    ]
+    owned.sort(key=lambda manager: len(manager.owner_chain), reverse=True)
+    preserved_handles: set[str] = set()
+    for manager in owned:
+        preserve: set[str] = set()
+        for task_id, record in manager._records.items():
+            if (
+                record.get("adopted")
+                and record.get("status") in {
+                    "queued", "running", "awaiting_adoption",
+                    "cancel_requested", "cancelling",
+                }
+            ):
+                preserve.add(task_id)
+                preserved_handles.add(task_id)
+                continue
+            if (
+                record.get("adoption_allowed")
+                and record.get("status") in {
+                    "queued", "running", "awaiting_adoption",
+                    "cancel_requested", "cancelling",
+                }
+            ):
+                manager.await_parent_adoption(task_id)
+                preserve.add(task_id)
+                preserved_handles.add(task_id)
+        await manager.close(frozenset(preserve))
+    return preserved_handles
 
 
 async def stop_owned_or_descendant_task(
@@ -1579,8 +1997,99 @@ async def stop_owned_or_descendant_task(
     )
 
 
+def forget_owned_or_adopted_task(
+    context: Any,
+    task_id: str,
+    *,
+    delete_output: bool = False,
+) -> None:
+    manager = get_background_task_manager(context)
+    owner_agent_id = getattr(context, "agent_id", None)
+    try:
+        manager.forget(
+            task_id,
+            owner_agent_id=owner_agent_id,
+            delete_output=delete_output,
+        )
+        return
+    except BackgroundTaskError as error:
+        if "different agent" not in str(error):
+            raise
+
+    store = getattr(context, "_store", None)
+    session_id = getattr(context, "session_id", None)
+    project_root = os.path.realpath(os.path.abspath(context.project_root))
+    if store is None or not session_id:
+        raise BackgroundTaskError("Adopted task cleanup requires a persistent session")
+    descendants = store.list_descendant_process_tasks(
+        session_id, project_root, limit=500,
+    )
+    record = next(
+        (item for item in descendants if item.get("task_id") == task_id),
+        None,
+    )
+    if (
+        record is None
+        or not record.get("adopted")
+        or record.get("adopted_by_agent_id") != owner_agent_id
+        or record.get("parent_session_id") != session_id
+    ):
+        raise BackgroundTaskError("Only an adopted direct-child handle can be forgotten")
+    child_key = (
+        record.get("session_id"),
+        project_root,
+        record.get("owner_agent_id"),
+    )
+    child_manager = getattr(context, "_background_task_managers", {}).get(child_key)
+    if child_manager is None:
+        raise BackgroundTaskError("The adopted task manager is unavailable")
+    child_manager.forget(
+        task_id,
+        owner_agent_id=record.get("owner_agent_id"),
+        delete_output=delete_output,
+    )
+
+
+def adopt_direct_descendant_task(context: Any, task_id: str) -> dict[str, Any]:
+    store = getattr(context, "_store", None)
+    session_id = getattr(context, "session_id", None)
+    owner_agent_id = getattr(context, "agent_id", None)
+    project_root = os.path.realpath(os.path.abspath(context.project_root))
+    if store is None or not session_id:
+        raise BackgroundTaskError("Task adoption requires a persistent session")
+    descendants = store.list_descendant_process_tasks(
+        session_id, project_root, limit=500,
+    )
+    record = next(
+        (item for item in descendants if item.get("task_id") == task_id),
+        None,
+    )
+    if (
+        record is None
+        or record.get("parent_agent_id") != owner_agent_id
+        or record.get("parent_session_id") != session_id
+    ):
+        raise BackgroundTaskError("Only a direct descendant handle can be adopted")
+    managers = getattr(context, "_background_task_managers", {})
+    child_key = (
+        record.get("session_id"),
+        project_root,
+        record.get("owner_agent_id"),
+    )
+    child_manager = managers.get(child_key)
+    if child_manager is None:
+        raise BackgroundTaskError("The descendant handle is no longer available to adopt")
+    return child_manager.adopt_task(
+        task_id,
+        parent_agent_id=owner_agent_id,
+        parent_session_id=session_id,
+    )
+
+
 __all__ = [
     "BackgroundTaskError", "BackgroundTaskManager", "DEFAULT_TASK_TIMEOUT_MS",
     "MAX_ACTIVE_TASKS", "MAX_TASK_OUTPUT_BYTES", "MAX_TASK_TIMEOUT_MS",
-    "get_background_task_manager", "stop_owned_or_descendant_task",
+    "adopt_direct_descendant_task", "close_owned_task_managers",
+    "forget_owned_or_adopted_task", "get_background_task_manager",
+    "stop_owned_or_descendant_task",
 ]

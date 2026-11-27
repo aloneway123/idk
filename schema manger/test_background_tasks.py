@@ -5,7 +5,11 @@ import tempfile
 import time
 
 import background_tasks
-from background_tasks import BackgroundTaskManager, route_process_event_to_context
+from background_tasks import (
+    BackgroundTaskManager,
+    close_owned_task_managers,
+    route_process_event_to_context,
+)
 
 
 class MemoryStore:
@@ -132,6 +136,55 @@ async def main():
         manager = BackgroundTaskManager(
             store, "session-a", root, on_complete=events.append,
         )
+
+        parent_handle = await manager.start("sleep 10", timeout_ms=5_000)
+        child_manager = BackgroundTaskManager(
+            store,
+            "child-session",
+            root,
+            owner_agent_id="child-agent",
+            parent_session_id="session-a",
+            parent_session_chain=["session-a"],
+            owner_chain=["child-agent"],
+        )
+        child_handle = await child_manager.start("sleep 10", timeout_ms=5_000)
+        grandchild_manager = BackgroundTaskManager(
+            store,
+            "grandchild-session",
+            root,
+            owner_agent_id="grandchild-agent",
+            parent_agent_id="child-agent",
+            parent_session_id="child-session",
+            parent_session_chain=["session-a", "child-session"],
+            owner_chain=["child-agent", "grandchild-agent"],
+        )
+        grandchild_handle = await grandchild_manager.start(
+            "sleep 10", timeout_ms=5_000,
+        )
+        shared_managers = {
+            ("session-a", os.path.realpath(root), None): manager,
+            ("child-session", os.path.realpath(root), "child-agent"): child_manager,
+            ("grandchild-session", os.path.realpath(root), "grandchild-agent"): grandchild_manager,
+        }
+        await close_owned_task_managers(type("Context", (), {
+            "session_id": "child-session",
+            "agent_id": "child-agent",
+            "project_root": root,
+            "_background_task_managers": shared_managers,
+        })())
+        child_after_owner_exit = child_manager._records[child_handle["task_id"]]
+        grandchild_after_owner_exit = grandchild_manager._records[
+            grandchild_handle["task_id"]
+        ]
+        assert child_after_owner_exit["status"] == "cancelled"
+        assert child_after_owner_exit["terminal_cause"] == "owner_ended"
+        assert grandchild_after_owner_exit["status"] == "cancelled"
+        assert grandchild_after_owner_exit["terminal_cause"] == "owner_ended"
+        assert manager._records[parent_handle["task_id"]]["status"] == "running"
+        await manager.stop(parent_handle["task_id"])
+        await child_manager.close()
+        await grandchild_manager.close()
+        print("✅ Child owner teardown cancels descendant handles but not ancestors")
 
         task = await manager.start(
             "printf 'hello background\\n'",
@@ -395,6 +448,390 @@ async def main():
         )
         print("✅ Shutdown preserves captured Monitor events without waking a cancelled monitor")
 
+        status_wait_calls = []
+        notification_manager = BackgroundTaskManager(
+            store, "session-mcp-status-notification", root,
+        )
+        status_polls = 0
+
+        async def poll_after_notification(_task_id):
+            nonlocal status_polls
+            status_polls += 1
+            return type("RemoteTask", (), {
+                "status": "working" if status_polls == 1 else "completed",
+                "pollInterval": 30_000,
+            })()
+
+        async def wake_on_status(_task_id, timeout_seconds):
+            status_wait_calls.append(timeout_seconds)
+
+        notification_task = await notification_manager.start_remote_mcp_task(
+            server_name="fake-server",
+            remote_tool_name="status_operation",
+            description="notification-assisted polling",
+            timeout_ms=2_000,
+            owner_agent_id=None,
+            idempotency_key="remote-status-notification",
+            request_hash=__import__("hashlib").sha256(b"status notification").hexdigest(),
+            start_task=lambda: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "taskId": "remote-status", "status": "working", "ttl": None,
+                "pollInterval": 30_000,
+            })()),
+            poll_task=poll_after_notification,
+            fetch_result=lambda _task_id: asyncio.sleep(0, result=type("RemoteResult", (), {
+                "content": [{"text": "notified"}], "isError": False,
+            })()),
+            cancel_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "status": "cancelled",
+            })()),
+            result_to_text=lambda result: "\n".join(
+                item["text"] for item in result.content
+            ),
+            wait_status=wake_on_status,
+        )
+        notified_result = await notification_manager.wait(notification_task["task_id"])
+        assert notified_result["status"] == "completed", notified_result
+        assert status_wait_calls == [30], status_wait_calls
+        await notification_manager.close()
+        print("✅ MCP status notifications wake polling; poll interval remains the fallback")
+
+        remote_events = []
+        remote_manager = BackgroundTaskManager(
+            store, "session-mcp-task", root, on_complete=remote_events.append,
+        )
+        remote_task = await remote_manager.start_remote_mcp_task(
+            server_name="fake-server",
+            remote_tool_name="slow_operation",
+            description="fake remote task",
+            timeout_ms=2_000,
+            owner_agent_id=None,
+            idempotency_key="remote-task-completion",
+            request_hash=__import__("hashlib").sha256(b"remote task").hexdigest(),
+            start_task=lambda: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "taskId": "remote-1", "status": "working", "ttl": 60_000,
+                "pollInterval": 1,
+            })()),
+            poll_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "status": "completed", "pollInterval": 1,
+            })()),
+            fetch_result=lambda _task_id: asyncio.sleep(0, result=type("RemoteResult", (), {
+                "content": [{"text": "remote result"}], "isError": False,
+            })()),
+            cancel_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "status": "cancelled",
+            })()),
+            result_to_text=lambda result: "\n".join(
+                item["text"] for item in result.content
+            ),
+        )
+        completed_remote = await remote_manager.wait(remote_task["task_id"])
+        assert completed_remote["status"] == "completed", completed_remote
+        persisted_remote = remote_manager._records[remote_task["task_id"]]
+        assert persisted_remote["remote_task_id"] == "remote-1"
+        assert persisted_remote["remote_ttl"] == 60_000
+        with open(completed_remote["output_file"], encoding="utf-8") as output:
+            assert output.read() == "remote result"
+        assert remote_events[-1]["event_id"] == f"{remote_task['task_id']}:completion:1"
+        print("✅ Remote MCP Tasks persist bounded results and stable completion events")
+
+        cancel_remote_manager = BackgroundTaskManager(
+            store, "session-mcp-cancel", root,
+        )
+        poll_started = asyncio.Event()
+        finish_remote = asyncio.Event()
+
+        async def wait_for_remote_result(_task_id):
+            poll_started.set()
+            await finish_remote.wait()
+            return type("RemoteTask", (), {"status": "completed"})()
+
+        cancel_remote = await cancel_remote_manager.start_remote_mcp_task(
+            server_name="fake-server",
+            remote_tool_name="slow_operation",
+            description="cancel confirmed remote task",
+            timeout_ms=2_000,
+            owner_agent_id=None,
+            idempotency_key="remote-task-cancel",
+            request_hash=__import__("hashlib").sha256(b"remote cancel").hexdigest(),
+            start_task=lambda: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "taskId": "remote-cancel", "status": "working", "ttl": 60_000,
+                "pollInterval": 1,
+            })()),
+            poll_task=wait_for_remote_result,
+            fetch_result=lambda _task_id: asyncio.sleep(0, result=type("RemoteResult", (), {
+                "content": [], "isError": False,
+            })()),
+            cancel_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "status": "cancelled",
+            })()),
+            result_to_text=lambda _result: "",
+        )
+        await asyncio.wait_for(poll_started.wait(), timeout=1)
+        stopped_remote = await cancel_remote_manager.stop(cancel_remote["task_id"])
+        assert stopped_remote["status"] == "cancelled", stopped_remote
+        assert stopped_remote["terminal_cause"] == "user_stop"
+        print("✅ Confirmed remote MCP cancellation suppresses completion")
+
+        ignored_cancel_manager = BackgroundTaskManager(
+            store, "session-mcp-cancel-ignored", root,
+            on_complete=remote_events.append,
+        )
+        ignored_poll_started = asyncio.Event()
+        finish_ignored_remote = asyncio.Event()
+
+        async def wait_for_ignored_result(_task_id):
+            ignored_poll_started.set()
+            await finish_ignored_remote.wait()
+            return type("RemoteTask", (), {"status": "completed"})()
+
+        ignored_remote = await ignored_cancel_manager.start_remote_mcp_task(
+            server_name="fake-server",
+            remote_tool_name="slow_operation",
+            description="unconfirmed remote cancellation",
+            timeout_ms=2_000,
+            owner_agent_id=None,
+            idempotency_key="remote-task-cancel-ignored",
+            request_hash=__import__("hashlib").sha256(b"remote ignored").hexdigest(),
+            start_task=lambda: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "taskId": "remote-ignored", "status": "working", "ttl": 60_000,
+                "pollInterval": 1,
+            })()),
+            poll_task=wait_for_ignored_result,
+            fetch_result=lambda _task_id: asyncio.sleep(0, result=type("RemoteResult", (), {
+                "content": [], "isError": False,
+            })()),
+            cancel_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "status": "working",
+            })()),
+            result_to_text=lambda _result: "",
+        )
+        await asyncio.wait_for(ignored_poll_started.wait(), timeout=1)
+        unconfirmed = await ignored_cancel_manager.stop(ignored_remote["task_id"])
+        assert unconfirmed["status"] == "cancel_failed", unconfirmed
+        finish_ignored_remote.set()
+        final_ignored = await ignored_cancel_manager.wait(ignored_remote["task_id"])
+        assert final_ignored["status"] == "cancel_failed", final_ignored
+        assert ignored_cancel_manager._records[
+            ignored_remote["task_id"]
+        ]["completion_suppressed"] is True
+        print("✅ Ignored remote cancellation stays visible and never wakes the agent")
+
+        ttl_cancelled = []
+        ttl_manager = BackgroundTaskManager(
+            store, "session-mcp-expired", root,
+            on_complete=remote_events.append,
+        )
+        expired_remote = await ttl_manager.start_remote_mcp_task(
+            server_name="fake-server",
+            remote_tool_name="slow_operation",
+            description="expired remote result",
+            timeout_ms=2_000,
+            owner_agent_id=None,
+            idempotency_key="remote-task-expired",
+            request_hash=__import__("hashlib").sha256(b"remote expired").hexdigest(),
+            start_task=lambda: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "taskId": "remote-expired", "status": "working", "ttl": 60_000,
+                "pollInterval": 1,
+            })()),
+            poll_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "status": "working", "pollInterval": 1,
+            })()),
+            fetch_result=lambda _task_id: asyncio.sleep(0, result=None),
+            cancel_task=lambda task_id: asyncio.sleep(0, result=ttl_cancelled.append(task_id) or type(
+                "RemoteTask", (), {"status": "cancelled"},
+            )()),
+            result_to_text=lambda _result: "",
+        )
+        ttl_record = ttl_manager._records[expired_remote["task_id"]]
+        ttl_record["remote_expires_at"] = time.time() - 1
+        ttl_manager._save(ttl_record)
+        expired_result = await ttl_manager.wait(expired_remote["task_id"])
+        assert expired_result["status"] == "orphaned", expired_result
+        assert "retention expired" in expired_result["error"]
+        assert ttl_cancelled == ["remote-expired"]
+        print("✅ Expired remote task retention becomes an orphan with best-effort cancel")
+
+        shutdown_remote_events = []
+        shutdown_remote_manager = BackgroundTaskManager(
+            store, "session-mcp-shutdown", root,
+            on_complete=shutdown_remote_events.append,
+        )
+        shutdown_poll_started = asyncio.Event()
+        shutdown_poll_wait = asyncio.Event()
+
+        async def wait_for_shutdown_result(_task_id):
+            shutdown_poll_started.set()
+            await shutdown_poll_wait.wait()
+            return type("RemoteTask", (), {"status": "working"})()
+
+        shutdown_remote = await shutdown_remote_manager.start_remote_mcp_task(
+            server_name="fake-server",
+            remote_tool_name="slow_operation",
+            description="owner shutdown remote task",
+            timeout_ms=2_000,
+            owner_agent_id=None,
+            idempotency_key="remote-task-shutdown",
+            request_hash=__import__("hashlib").sha256(b"remote shutdown").hexdigest(),
+            start_task=lambda: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "taskId": "remote-shutdown", "status": "working", "ttl": None,
+                "pollInterval": 1,
+            })()),
+            poll_task=wait_for_shutdown_result,
+            fetch_result=lambda _task_id: asyncio.sleep(0, result=None),
+            cancel_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "status": "working",
+            })()),
+            result_to_text=lambda _result: "",
+        )
+        await asyncio.wait_for(shutdown_poll_started.wait(), timeout=1)
+        await shutdown_remote_manager.close()
+        shutdown_record = shutdown_remote_manager._records[shutdown_remote["task_id"]]
+        assert shutdown_record["status"] == "cancel_failed", shutdown_record
+        assert shutdown_record["terminal_cause"] == "owner_ended"
+        assert shutdown_record["completion_suppressed"] is True
+        assert not shutdown_remote_events
+        print("✅ Owner shutdown records unconfirmed remote cancellation without waking")
+
+        recovered_remote_events = []
+        recoverable_id = "bmcp-recoverable"
+        recoverable_output = os.path.join(root, f"{recoverable_id}.log")
+        store.save_process_task("session-mcp-restart", root, {
+            "schema_version": "1.0",
+            "task_id": recoverable_id,
+            "type": "remote_mcp",
+            "status": "running",
+            "server_name": "fake-server",
+            "remote_task_id": "durable-after-restart",
+            "remote_expires_at": time.time() + 60,
+            "deadline": time.time() + 10,
+            "output_file": recoverable_output,
+            "output_limit": 1024,
+            "output_bytes": 0,
+            "output_truncated": False,
+            "completion_event_id": f"{recoverable_id}:completion:1",
+            "completion_sequence": 1,
+            "completion_acknowledged": False,
+            "completion_suppressed": False,
+        })
+        recovery_manager = BackgroundTaskManager(
+            store, "session-mcp-restart", root,
+            on_complete=recovered_remote_events.append,
+        )
+        assert recovery_manager._records[recoverable_id]["status"] == "orphaned"
+        assert recovery_manager._records[recoverable_id]["remote_recoverable"] is True
+        recovered_count = recovery_manager.recover_remote_mcp_tasks(
+            "fake-server",
+            poll_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "status": "completed", "pollInterval": 1,
+            })()),
+            fetch_result=lambda _task_id: asyncio.sleep(0, result=type("RemoteResult", (), {
+                "content": [{"text": "recovered after restart"}], "isError": False,
+            })()),
+            cancel_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "status": "cancelled",
+            })()),
+            result_to_text=lambda result: "\n".join(
+                item["text"] for item in result.content
+            ),
+        )
+        assert recovered_count == 1
+        recovered_result = await recovery_manager.wait(recoverable_id)
+        assert recovered_result["status"] == "completed", recovered_result
+        with open(recoverable_output, encoding="utf-8") as output:
+            assert output.read() == "recovered after restart"
+        assert recovered_remote_events[-1]["event_id"] == f"{recoverable_id}:completion:1"
+        print("✅ Unexpired remote MCP tasks recover after manager restart")
+
+        retry_id = "bmcp-retry"
+        store.save_process_task("session-mcp-retry", root, {
+            "schema_version": "1.0",
+            "task_id": retry_id,
+            "type": "remote_mcp",
+            "status": "running",
+            "server_name": "fake-server",
+            "remote_task_id": "temporarily-unreachable",
+            "remote_expires_at": time.time() + 60,
+            "deadline": time.time() + 10,
+            "output_file": os.path.join(root, f"{retry_id}.log"),
+            "output_limit": 1024,
+            "completion_event_id": f"{retry_id}:completion:1",
+            "completion_sequence": 1,
+            "completion_acknowledged": False,
+            "completion_suppressed": False,
+        })
+        retry_events = []
+        retry_manager = BackgroundTaskManager(
+            store, "session-mcp-retry", root, on_complete=retry_events.append,
+        )
+
+        async def unavailable_remote(_task_id):
+            raise ConnectionError("temporary transport loss")
+
+        assert retry_manager.recover_remote_mcp_tasks(
+            "fake-server",
+            poll_task=unavailable_remote,
+            fetch_result=lambda _task_id: asyncio.sleep(0, result=None),
+            cancel_task=lambda _task_id: asyncio.sleep(0, result=None),
+            result_to_text=lambda _result: "",
+        ) == 1
+        first_orphan = await retry_manager.wait(retry_id)
+        assert first_orphan["status"] == "orphaned", first_orphan
+        assert retry_events[-1]["event_id"] == f"{retry_id}:completion:1"
+        assert retry_manager.recover_remote_mcp_tasks(
+            "fake-server",
+            poll_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "status": "completed", "pollInterval": 1,
+            })()),
+            fetch_result=lambda _task_id: asyncio.sleep(0, result=type("RemoteResult", (), {
+                "content": [{"text": "recovered after temporary loss"}],
+                "isError": False,
+            })()),
+            cancel_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
+                "status": "cancelled",
+            })()),
+            result_to_text=lambda result: "\n".join(
+                item["text"] for item in result.content
+            ),
+        ) == 1
+        final_retry = await retry_manager.wait(retry_id)
+        assert final_retry["status"] == "completed", final_retry
+        assert [event["event_id"] for event in retry_events] == [
+            f"{retry_id}:completion:1",
+            f"{retry_id}:completion:2",
+        ]
+        print("✅ Remote MCP recovery advances completion sequence without dedup collision")
+
+        expired_id = "bmcp-expired"
+        store.save_process_task("session-mcp-restart", root, {
+            "schema_version": "1.0",
+            "task_id": expired_id,
+            "type": "remote_mcp",
+            "status": "running",
+            "server_name": "fake-server",
+            "remote_task_id": "expired-after-restart",
+            "remote_expires_at": time.time() - 1,
+            "deadline": time.time() + 10,
+            "output_file": os.path.join(root, f"{expired_id}.log"),
+            "output_limit": 1024,
+            "completion_event_id": f"{expired_id}:completion:1",
+            "completion_sequence": 1,
+            "completion_acknowledged": False,
+            "completion_suppressed": False,
+        })
+        expired_recovery_manager = BackgroundTaskManager(
+            store, "session-mcp-restart", root,
+        )
+        assert expired_recovery_manager._records[expired_id]["status"] == "orphaned"
+        assert expired_recovery_manager._records[expired_id]["remote_recoverable"] is False
+        assert expired_recovery_manager.recover_remote_mcp_tasks(
+            "fake-server",
+            poll_task=lambda _task_id: asyncio.sleep(0, result=None),
+            fetch_result=lambda _task_id: asyncio.sleep(0, result=None),
+            cancel_task=lambda _task_id: asyncio.sleep(0, result=None),
+            result_to_text=lambda _result: "unexpected",
+        ) == 0
+        print("✅ Expired remote MCP tasks stay orphaned and are not polled")
+
         stale_task_id = "b12345678"
         store.save_process_task("session-c", root, {
             "schema_version": "1.0",
@@ -473,6 +910,14 @@ async def main():
         await retention_manager.close()
         await pruned_manager.close()
         await shutdown_restart.close()
+        await notification_manager.close()
+        await remote_manager.close()
+        await cancel_remote_manager.close()
+        await ignored_cancel_manager.close()
+        await ttl_manager.close()
+        await recovery_manager.close()
+        await expired_recovery_manager.close()
+        await retry_manager.close()
 
 
 asyncio.run(main())

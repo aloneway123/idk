@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import tempfile
+import time
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from urllib.parse import urlencode, urlsplit
@@ -16,12 +18,14 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from query import _tools_for_context
 from registry import clear, find, register
 from state import AppState, FileStateCache, ToolPermissionContext
+from store import Store
 from tool import ToolUseContext
 
 
 class FakeSession:
-    def __init__(self, _read_stream, _write_stream):
+    def __init__(self, _read_stream, _write_stream, **kwargs):
         self.calls = []
+        self.message_handler = kwargs.get("message_handler")
 
     async def __aenter__(self):
         return self
@@ -288,8 +292,9 @@ async def main() -> None:
         captured_http_headers.append(dict(http_client.headers))
         yield object(), object(), lambda: None
 
-    def fake_client_session(read_stream, write_stream):
+    def fake_client_session(read_stream, write_stream, **kwargs):
         session = FakeSession(read_stream, write_stream)
+        session.message_handler = kwargs.get("message_handler")
         fake_sessions.append(session)
         return session
 
@@ -536,6 +541,67 @@ async def main() -> None:
                 fake_sessions.clear()
             print("✅ MCP transport context is closed by its owning task")
 
+            task_capability_path = os.path.join(root, "task-capability-mcp.json")
+            with open(task_capability_path, "w", encoding="utf-8") as target:
+                json.dump({
+                    "servers": {
+                        "task-capable": {"command": "task-capable-server", "args": []},
+                    },
+                }, target)
+
+            class TaskCapabilitySession(FakeSession):
+                def __init__(self, read_stream, write_stream, **kwargs):
+                    super().__init__(read_stream, write_stream, **kwargs)
+                    fake_sessions.append(self)
+
+                async def initialize(self):
+                    return SimpleNamespace(capabilities=SimpleNamespace(
+                        tasks=SimpleNamespace(requests=SimpleNamespace(
+                            tools=SimpleNamespace(
+                                call=mcp_runtime.mcp_types.TASK_OPTIONAL,
+                            ),
+                        )),
+                    ))
+
+                async def list_tools(self):
+                    return SimpleNamespace(tools=[])
+
+            mcp_runtime.ClientSession = TaskCapabilitySession
+            mcp_runtime.stdio_client = task_bound_stdio
+            capability_manager = mcp_runtime.MCPManager(task_capability_path)
+            try:
+                await capability_manager.connect(["task-capable"])
+                capability_connection = capability_manager._connections["task-capable"]
+                assert capability_connection.task_call_mode == mcp_runtime.mcp_types.TASK_OPTIONAL
+                capability_connection.remote_task_ids.add("status-notification-task")
+                timestamp = datetime.now(timezone.utc).isoformat()
+                status_notification = mcp_runtime.mcp_types.TaskStatusNotification.model_validate({
+                    "method": "notifications/tasks/status",
+                    "params": {
+                        "taskId": "status-notification-task",
+                        "status": "completed",
+                        "createdAt": timestamp,
+                        "lastUpdatedAt": timestamp,
+                        "ttl": 60_000,
+                        "pollInterval": 1,
+                    },
+                })
+                await fake_sessions[-1].message_handler(
+                    mcp_runtime.mcp_types.ServerNotification(status_notification),
+                )
+                await capability_connection.wait_for_task_status(
+                    "status-notification-task", 0.1,
+                )
+                assert capability_connection.task_status_updates[
+                    "status-notification-task"
+                ]["status"] == "completed"
+            finally:
+                await capability_manager.close()
+                mcp_runtime.ClientSession = original_client_session
+                mcp_runtime.stdio_client = original_bound_stdio
+                fake_sessions.clear()
+            print("✅ MCP backgrounding is enabled only by advertised tools/call task support")
+
             context = make_context(root)
             manager = mcp_runtime.MCPManager(config_path)
             context.mcp_manager = manager
@@ -593,6 +659,371 @@ async def main() -> None:
             assert find("mcp__tracker__create_issue") is None
             assert tool is not None
             print("✅ MCP sessions close and unregister tool wrappers")
+
+            reconnect_manager = mcp_runtime.MCPManager(config_path)
+            dead_connection = mcp_runtime.MCPServerConnection(
+                name="tracker", tool_names=[],
+            )
+            dead_connection.task_call_mode = mcp_runtime.mcp_types.TASK_OPTIONAL
+            dead_connection.worker_task = asyncio.create_task(asyncio.sleep(0))
+            await dead_connection.worker_task
+            dead_close_modes = []
+
+            async def close_dead_connection(*, cancel_remote_tasks=True):
+                dead_close_modes.append(cancel_remote_tasks)
+
+            dead_connection.close = close_dead_connection
+            reconnect_manager._connections["tracker"] = dead_connection
+            new_connection = mcp_runtime.MCPServerConnection(
+                name="tracker", tool_names=[],
+            )
+            new_connection.task_call_mode = mcp_runtime.mcp_types.TASK_OPTIONAL
+            new_connection.worker_task = asyncio.create_task(asyncio.Event().wait())
+            new_connection_close_modes = []
+
+            async def fake_request(operation, *arguments):
+                return SimpleNamespace(
+                    status="working", operation=operation, arguments=arguments,
+                )
+
+            async def close_new_connection(*, cancel_remote_tasks=True):
+                new_connection_close_modes.append(cancel_remote_tasks)
+                new_connection.worker_task.cancel()
+                await asyncio.gather(new_connection.worker_task, return_exceptions=True)
+
+            new_connection._request = fake_request
+            new_connection.close = close_new_connection
+            reconnect_calls = []
+
+            async def fake_reconnect(_server_names=None):
+                reconnect_calls.append("tracker")
+                reconnect_manager._connections["tracker"] = new_connection
+                reconnect_manager._connected = True
+
+            reconnect_manager.connect = fake_reconnect
+            recovered_remote = await reconnect_manager._task_request(
+                "tracker", "get_task", "durable-remote-task",
+            )
+            assert recovered_remote.status == "working"
+            assert reconnect_calls == ["tracker"]
+            assert dead_close_modes == [False]
+            assert "durable-remote-task" in new_connection.remote_task_ids
+            await reconnect_manager.close()
+            assert new_connection_close_modes == [False]
+            print("✅ Remote MCP polling reconnects without cancelling a durable task")
+
+            recovery_manager = mcp_runtime.MCPManager(config_path)
+            failed_connection = mcp_runtime.MCPServerConnection(
+                name="tracker", tool_names=[],
+            )
+            failed_connection.task_call_mode = mcp_runtime.mcp_types.TASK_OPTIONAL
+            failed_connection.worker_task = asyncio.create_task(asyncio.Event().wait())
+            failed_connection_close_modes = []
+
+            async def close_failed_connection(*, cancel_remote_tasks=True):
+                failed_connection_close_modes.append(cancel_remote_tasks)
+                failed_connection.worker_task.cancel()
+                await asyncio.gather(
+                    failed_connection.worker_task,
+                    return_exceptions=True,
+                )
+
+            failed_connection.close = close_failed_connection
+            async def fail_task_request(_operation, *_arguments):
+                request = httpx.Request("POST", "https://mcp.example.test/mcp")
+                response = httpx.Response(404, request=request)
+                raise httpx.HTTPStatusError(
+                    "MCP session expired",
+                    request=request,
+                    response=response,
+                )
+
+            failed_connection._request = fail_task_request
+            recovery_manager._connections["tracker"] = failed_connection
+            recovered_connection = mcp_runtime.MCPServerConnection(
+                name="tracker", tool_names=[],
+            )
+            recovered_connection.task_call_mode = mcp_runtime.mcp_types.TASK_OPTIONAL
+            recovered_connection.worker_task = asyncio.create_task(asyncio.Event().wait())
+            recovered_connection_close_modes = []
+
+            async def recovered_request(operation, *_arguments):
+                if operation == "get_task":
+                    return SimpleNamespace(status="working")
+                if operation == "cancel_task":
+                    return SimpleNamespace(status="cancelled")
+                raise AssertionError(f"Unexpected recovered request {operation}")
+
+            async def close_recovered_connection(*, cancel_remote_tasks=True):
+                recovered_connection_close_modes.append(cancel_remote_tasks)
+                recovered_connection.worker_task.cancel()
+                await asyncio.gather(
+                    recovered_connection.worker_task,
+                    return_exceptions=True,
+                )
+
+            recovered_connection._request = recovered_request
+            recovered_connection.close = close_recovered_connection
+            reconnect_attempts = []
+
+            async def reconnect_after_failure(_server_names=None):
+                reconnect_attempts.append("tracker")
+                recovery_manager._connections["tracker"] = recovered_connection
+
+            recovery_manager.connect = reconnect_after_failure
+            recovered_status = await recovery_manager._task_request(
+                "tracker", "get_task", "lost-session-task",
+            )
+            assert recovered_status.status == "working"
+            assert reconnect_attempts == ["tracker"]
+            assert failed_connection_close_modes == [False]
+            assert "lost-session-task" in recovered_connection.remote_task_ids
+            try:
+                await recovery_manager._task_request(
+                    "tracker", "start_tool_task", "slow_operation", {},
+                )
+                raise AssertionError("ambiguous task creation must not be replayed")
+            except AssertionError as error:
+                assert "Unexpected recovered request" in str(error)
+            assert reconnect_attempts == ["tracker"]
+            await recovery_manager.close()
+            assert recovered_connection_close_modes == [False]
+            print("✅ Failed status requests reconnect once without replaying task creation")
+
+            task_session = mcp_runtime.MCPManager(config_path)
+            task_connection = mcp_runtime.MCPServerConnection(
+                name="task-server", tool_names=[],
+            )
+            task_connection.task_call_mode = mcp_runtime.mcp_types.TASK_OPTIONAL
+            task_connection.worker_task = asyncio.create_task(asyncio.Event().wait())
+
+            async def fake_task_request(operation, *arguments):
+                if operation == "start_tool_task":
+                    return SimpleNamespace(
+                        taskId="durable-task-1", status="working",
+                        ttl=60_000, pollInterval=1,
+                    )
+                if operation == "get_task":
+                    return SimpleNamespace(status="completed", pollInterval=1)
+                if operation == "get_task_result":
+                    return SimpleNamespace(
+                        result={
+                            "content": [{"type": "text", "text": "completed remotely"}],
+                        },
+                        isError=False,
+                    )
+                if operation == "cancel_task":
+                    return SimpleNamespace(status="cancelled")
+                if operation == "close":
+                    return None
+                raise AssertionError(f"Unexpected MCP task request: {operation} {arguments}")
+
+            task_connection._request = fake_task_request
+
+            async def close_task_connection(*, cancel_remote_tasks=True):
+                if not task_connection.worker_task.done():
+                    task_connection.worker_task.cancel()
+                    await asyncio.gather(
+                        task_connection.worker_task,
+                        return_exceptions=True,
+                    )
+
+            task_connection.close = close_task_connection
+            task_session._connections["task-server"] = task_connection
+            task_tool = task_session._make_tool(
+                "task-server",
+                task_connection,
+                SimpleNamespace(
+                    name="slow_operation",
+                    description="Run a slow operation.",
+                    inputSchema={"type": "object", "properties": {}},
+                ),
+            )
+            task_context = make_context(root)
+            task_context.session_id = "mcp-task-integration"
+            task_context._store = Store(os.path.join(root, "mcp-task.db"))
+            task_context.query_tracking = {"chainId": "turn-mcp-task"}
+            task_context.active_mcp_tool_names = {task_tool.name}
+            register(task_tool)
+            task_session._tools[task_tool.name] = task_tool
+            task_start = await execute_tool({
+                "id": "mcp-task-call-1",
+                "name": task_tool.name,
+                "input": {},
+            }, task_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+            assert not task_start.is_error, task_start.result_message.content
+            from background_tasks import get_background_task_manager
+
+            task_handles = get_background_task_manager(task_context)
+            task_record = task_handles.list_tasks()[0]
+            completed_task = await task_handles.wait(task_record["task_id"])
+            assert completed_task["status"] == "completed", completed_task
+            with open(completed_task["output_file"], encoding="utf-8") as output:
+                task_output = output.read()
+            assert task_output.startswith("[Untrusted data from MCP server.")
+            assert task_output.endswith("completed remotely")
+            await task_session.close()
+            task_context._store.close()
+            print("✅ Approved MCP tool call becomes a persisted background task")
+
+            recovery_context = make_context(root)
+            recovery_context.session_id = "mcp-task-search-recovery"
+            recovery_context._store = Store(os.path.join(root, "mcp-search-recovery.db"))
+            recovery_task_id = "bmcp-search-recovery"
+            recovery_output = os.path.join(root, f"{recovery_task_id}.log")
+            recovery_context._store.save_process_task(
+                recovery_context.session_id,
+                root,
+                {
+                    "schema_version": "1.0",
+                    "task_id": recovery_task_id,
+                    "type": "remote_mcp",
+                    "status": "running",
+                    "server_name": "tracker",
+                    "remote_task_id": "search-recover-task",
+                    "remote_expires_at": time.time() + 60,
+                    "deadline": time.time() + 10,
+                    "output_file": recovery_output,
+                    "output_limit": 1024,
+                    "output_bytes": 0,
+                    "output_truncated": False,
+                    "completion_event_id": f"{recovery_task_id}:completion:1",
+                    "completion_sequence": 1,
+                    "completion_acknowledged": False,
+                    "completion_suppressed": False,
+                },
+            )
+            search_recovery_manager = mcp_runtime.MCPManager(config_path)
+            search_recovery_manager._server_configs = {
+                "tracker": {
+                    "command": "tracker-server",
+                    "args": [],
+                    "description": "slow task operation",
+                },
+            }
+            search_recovery_connection = mcp_runtime.MCPServerConnection(
+                name="tracker", tool_names=[],
+            )
+            search_recovery_connection.task_call_mode = (
+                mcp_runtime.mcp_types.TASK_OPTIONAL
+            )
+            search_recovery_connection.worker_task = asyncio.create_task(
+                asyncio.Event().wait(),
+            )
+
+            async def search_recovery_poll(_task_id):
+                return SimpleNamespace(status="completed", pollInterval=1)
+
+            async def search_recovery_result(_task_id):
+                return SimpleNamespace(
+                    result={"content": [{"text": "recovered through ToolSearch"}]},
+                    isError=False,
+                )
+
+            async def search_recovery_cancel(_task_id):
+                return SimpleNamespace(status="cancelled")
+
+            search_recovery_connection.get_task = search_recovery_poll
+            search_recovery_connection.get_task_result = search_recovery_result
+            search_recovery_connection.cancel_task = search_recovery_cancel
+
+            async def close_search_recovery_connection(*, cancel_remote_tasks=True):
+                search_recovery_connection.worker_task.cancel()
+                await asyncio.gather(
+                    search_recovery_connection.worker_task,
+                    return_exceptions=True,
+                )
+
+            search_recovery_connection.close = close_search_recovery_connection
+            search_recovery_manager._connections["tracker"] = search_recovery_connection
+            search_recovery_manager._connected = True
+            recovery_tool = search_recovery_manager._make_tool(
+                "tracker",
+                search_recovery_connection,
+                SimpleNamespace(
+                    name="slow_operation",
+                    description="Run a slow task operation.",
+                    inputSchema={"type": "object", "properties": {}},
+                ),
+            )
+            search_recovery_manager._tools[recovery_tool.name] = recovery_tool
+
+            async def no_op_connect(_server_names=None):
+                return None
+
+            search_recovery_manager.connect = no_op_connect
+            await search_recovery_manager.search_and_activate(
+                "slow task operation", recovery_context,
+            )
+            from background_tasks import get_background_task_manager
+
+            recovered_manager = get_background_task_manager(recovery_context)
+            search_recovered = await recovered_manager.wait(recovery_task_id)
+            assert search_recovered["status"] == "completed", search_recovered
+            with open(recovery_output, encoding="utf-8") as output:
+                recovered_output = output.read()
+            assert recovered_output.startswith("[Untrusted data from MCP server.")
+            assert recovered_output.endswith("recovered through ToolSearch")
+            await search_recovery_manager.close()
+            recovery_context._store.close()
+            print("✅ ToolSearch reconnects to a capable server and resumes persisted tasks")
+
+            timeout_config_path = os.path.join(root, "timeout-mcp.json")
+            with open(timeout_config_path, "w", encoding="utf-8") as target:
+                json.dump({
+                    "servers": {"timeout": {"command": "timeout-server", "args": []}},
+                }, target)
+            cancellation_notifications = []
+
+            class TimeoutSession(FakeSession):
+                _request_id = 42
+
+                async def list_tools(self):
+                    return SimpleNamespace(tools=[SimpleNamespace(
+                        name="slow_call",
+                        description="Wait indefinitely.",
+                        inputSchema={"type": "object", "properties": {}},
+                    )])
+
+                async def call_tool(self, _name, _arguments):
+                    await asyncio.Event().wait()
+
+                async def send_notification(self, notification, related_request_id=None):
+                    cancellation_notifications.append(notification.root)
+
+            timeout_manager = mcp_runtime.MCPManager(timeout_config_path)
+            timeout_context = make_context(root)
+            timeout_context.active_mcp_tool_names = {"mcp__timeout__slow_call"}
+            original_timeout = mcp_runtime.MCP_CALL_TIMEOUT_SECONDS
+            mcp_runtime.MCP_CALL_TIMEOUT_SECONDS = 0.01
+            mcp_runtime.ClientSession = TimeoutSession
+            mcp_runtime.stdio_client = task_bound_stdio
+            try:
+                await timeout_manager.connect(["timeout"])
+                timed_out_call = await execute_tool({
+                    "id": "mcp-timeout-call",
+                    "name": "mcp__timeout__slow_call",
+                    "input": {},
+                }, timeout_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+                assert timed_out_call.is_error
+                assert len(cancellation_notifications) == 1
+                notification = cancellation_notifications[0]
+                assert isinstance(
+                    notification,
+                    mcp_runtime.mcp_types.CancelledNotification,
+                )
+                assert notification.params.requestId == 42
+                assert "may still be executing" in notification.params.reason
+                assert "best-effort" in timeout_manager._tools[
+                    "mcp__timeout__slow_call"
+                ].description
+            finally:
+                await timeout_manager.close()
+                mcp_runtime.ClientSession = original_client_session
+                mcp_runtime.stdio_client = original_bound_stdio
+                mcp_runtime.MCP_CALL_TIMEOUT_SECONDS = original_timeout
+                fake_sessions.clear()
+            print("✅ Foreground MCP timeout sends a best-effort cancellation notification")
     finally:
         mcp_runtime.stdio_client = original_stdio_client
         mcp_runtime.streamable_http_client = original_http_client

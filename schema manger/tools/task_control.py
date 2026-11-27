@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 
 from background_tasks import (
     BackgroundTaskError,
+    adopt_direct_descendant_task,
+    forget_owned_or_adopted_task,
     get_background_task_manager,
     stop_owned_or_descendant_task,
 )
@@ -30,6 +32,10 @@ class TaskStopInput(BaseModel):
 
 
 class TaskForgetInput(BaseModel):
+    task_id: str = Field(min_length=1, max_length=64)
+
+
+class TaskAdoptInput(BaseModel):
     task_id: str = Field(min_length=1, max_length=64)
 
 
@@ -58,7 +64,8 @@ async def _list_tasks(
         tasks = [
             task for task in tasks
             if task.get("status") in {
-                "queued", "running", "cancel_requested", "cancelling",
+                "queued", "running", "awaiting_adoption",
+                "cancel_requested", "cancelling",
                 "cancel_failed",
             }
         ]
@@ -87,11 +94,8 @@ async def _forget_task(
     _on_progress=None,
 ) -> ToolResult:
     try:
-        manager = get_background_task_manager(context)
-        manager.forget(
-            input.task_id,
-            owner_agent_id=getattr(context, "agent_id", None),
-            delete_output=True,
+        forget_owned_or_adopted_task(
+            context, input.task_id, delete_output=True,
         )
     except BackgroundTaskError as error:
         return ToolResult(data={"is_error": True, "error": str(error)})
@@ -99,6 +103,20 @@ async def _forget_task(
         "forgotten_task_id": input.task_id,
         "output_deleted": True,
     })
+
+
+async def _adopt_task(
+    input: TaskAdoptInput,
+    context: ToolUseContext,
+    _can_use_tool=None,
+    _parent_message=None,
+    _on_progress=None,
+) -> ToolResult:
+    try:
+        task = adopt_direct_descendant_task(context, input.task_id)
+    except BackgroundTaskError as error:
+        return ToolResult(data={"is_error": True, "error": str(error)})
+    return ToolResult(data={"adopted_task": task, "sandbox_unchanged": True})
 
 
 async def _allow_list(input: TaskListInput, _context: ToolUseContext):
@@ -119,6 +137,17 @@ async def _ask_to_forget(input: TaskForgetInput, _context: ToolUseContext):
             f"Forget completed task {input.task_id} and permanently delete its output file?"
         ),
         decision_reason=OtherReason(reason="background_task_forget"),
+        updated_input=input.model_dump(),
+    )
+
+
+async def _ask_to_adopt(input: TaskAdoptInput, _context: ToolUseContext):
+    return PermissionAskDecision(
+        message=(
+            f"Adopt sandboxed descendant task {input.task_id}? It will continue "
+            "within its existing disposable sandbox and resource limits."
+        ),
+        decision_reason=OtherReason(reason="background_task_adoption"),
         updated_input=input.model_dump(),
     )
 
@@ -167,8 +196,30 @@ TaskForgetTool = build_tool(
     requires_user_interaction=lambda: True,
 )
 
+TaskAdoptTool = build_tool(
+    name="TaskAdopt",
+    description=(
+        "Adopt a direct child Task's explicitly adoption-enabled sandboxed Bash handle "
+        "before its grace period expires. Adoption changes notification ownership, "
+        "not sandbox permissions."
+    ),
+    prompt=(
+        "Use only after reviewing a direct child's active handle. Adoption requires "
+        "user approval and does not expand the handle's sandbox or file scope."
+    ),
+    input_schema=TaskAdoptInput,
+    call=_adopt_task,
+    map_tool_result_to_tool_result_block_param=_map_result,
+    render_tool_use_message=lambda input, _options: f"TaskAdopt({input.get('task_id', '')})",
+    max_result_size_chars=4_000,
+    is_read_only=lambda _input: False,
+    is_concurrency_safe=lambda _input: False,
+    check_permissions=_ask_to_adopt,
+    requires_user_interaction=lambda: True,
+)
+
 
 __all__ = [
-    "TaskForgetInput", "TaskForgetTool", "TaskListInput", "TaskListTool",
-    "TaskStopInput", "TaskStopTool",
+    "TaskAdoptInput", "TaskAdoptTool", "TaskForgetInput", "TaskForgetTool",
+    "TaskListInput", "TaskListTool", "TaskStopInput", "TaskStopTool",
 ]

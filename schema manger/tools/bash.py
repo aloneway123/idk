@@ -36,7 +36,10 @@ from pydantic import BaseModel, Field, field_validator
 
 from messages import ToolUseBlock  # re-export for callers
 from permission_types import PermissionAllowDecision
-from os_sandbox import build_readonly_sandbox_command
+from os_sandbox import (
+    build_readonly_sandbox_command,
+    build_task_sandbox_command,
+)
 from tool import ToolResult, ToolUseContext, ValidationResult, build_tool
 from path_safety import check_path_safety_for_auto_edit, is_dangerous_removal_path
 
@@ -349,7 +352,17 @@ def _validate_input(input: BashInput, ctx: ToolUseContext) -> ValidationResult:
     if input.run_in_background and getattr(ctx, "workflow_sandbox_root", None):
         return ValidationResult(
             result=False,
-            message="Background commands are not available inside read-only workflows.",
+            message="Background commands are not available inside sandboxed workflows or Task workers.",
+            error_code=4,
+        )
+    if (
+        input.run_in_background
+        and getattr(ctx, "task_sandbox_root", None)
+        and not getattr(ctx, "task_handle_adoption_allowed", False)
+    ):
+        return ValidationResult(
+            result=False,
+            message="Background Task Bash requires explicit parent handle-adoption permission.",
             error_code=4,
         )
 
@@ -533,7 +546,16 @@ async def _call(
     cmd = input.command
     timeout_ms = input.timeout or DEFAULT_TIMEOUT_MS
     timeout_s = timeout_ms / 1000.0
-    workflow_sandboxed = bool(getattr(ctx, "workflow_sandbox_root", None))
+    workflow_root = getattr(ctx, "workflow_sandbox_root", None)
+    task_root = getattr(ctx, "task_sandbox_root", None)
+    sandbox_root = workflow_root or task_root
+    allow_adoption = bool(getattr(ctx, "task_handle_adoption_allowed", False))
+    if input.run_in_background and (
+        workflow_root is not None or (task_root is not None and not allow_adoption)
+    ):
+        raise ValueError(
+            "Background Task Bash requires explicit parent handle-adoption permission."
+        )
 
     if input.run_in_background:
         from background_tasks import (
@@ -542,13 +564,36 @@ async def _call(
         )
 
         manager = get_background_task_manager(ctx)
-        task = await manager.start(
-            cmd,
-            timeout_ms=timeout_ms,
-            description=input.description,
-            owner_agent_id=getattr(ctx, "agent_id", None),
-            idempotency_key=process_tool_idempotency_key(ctx, "bash"),
-        )
+        sandbox_workspace = None
+        sandbox_root = None
+        if task_root is not None:
+            from os_sandbox import materialize_task_sandbox
+
+            file_scope = getattr(ctx, "file_scope", None)
+            if file_scope is None:
+                raise ValueError("Sandboxed Task Bash requires a declared file scope")
+            sandbox_workspace = materialize_task_sandbox(file_scope)
+            sandbox_root = sandbox_workspace.name
+        try:
+            task = await manager.start(
+                cmd,
+                timeout_ms=timeout_ms,
+                description=input.description,
+                owner_agent_id=getattr(ctx, "agent_id", None),
+                idempotency_key=process_tool_idempotency_key(ctx, "bash"),
+                sandbox_root=sandbox_root,
+                sandbox_workspace=sandbox_workspace,
+                allow_adoption=allow_adoption and sandbox_root is not None,
+            )
+        except Exception:
+            if sandbox_workspace is not None:
+                sandbox_workspace.cleanup()
+            raise
+        if (
+            sandbox_workspace is not None
+            and manager._sandbox_workspaces.get(task["task_id"]) is not sandbox_workspace
+        ):
+            sandbox_workspace.cleanup()
         return ToolResult(data={"background_task": task})
 
     has_task_store = bool(
@@ -556,13 +601,18 @@ async def _call(
         and getattr(ctx, "session_id", None)
         and getattr(ctx, "project_root", None)
     )
-    if not workflow_sandboxed and has_task_store:
+    if sandbox_root is None and has_task_store:
         return await _managed_foreground_call(input, ctx, on_progress)
 
     try:
-        if workflow_sandboxed:
+        if sandbox_root is not None:
+            sandbox_command = (
+                build_task_sandbox_command(sandbox_root, cmd)
+                if task_root is not None
+                else build_readonly_sandbox_command(sandbox_root, cmd)
+            )
             proc = await asyncio.create_subprocess_exec(
-                *build_readonly_sandbox_command(ctx.workflow_sandbox_root, cmd),
+                *sandbox_command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=os.name == "posix",
@@ -630,7 +680,7 @@ async def _call(
     truncated = False
     if len(combined) > MAX_OUTPUT_LENGTH:
         truncated = True
-        if not workflow_sandboxed:
+        if sandbox_root is None:
             try:
                 fd, full_output_path = tempfile.mkstemp(
                     prefix="bash_output_", suffix=".txt",

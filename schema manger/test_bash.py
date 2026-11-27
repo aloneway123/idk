@@ -3,6 +3,7 @@ import asyncio
 import os
 import shutil
 import tempfile
+from types import SimpleNamespace
 
 from registry import register, clear
 from execute import execute_tool
@@ -343,6 +344,73 @@ async def main():
                 result.data, "sandbox-large-output",
             )["content"].lower()
             assert os.path.getsize(large_path) == MAX_OUTPUT_LENGTH + 1
+            task_context = make_ctx()
+            task_context.task_sandbox_root = sandbox_root
+            background_input = BashInput(
+                command="sleep 1", run_in_background=True,
+            )
+            validation = BashTool.validate_input(background_input, task_context)
+            assert validation.result is False
+            try:
+                await BashTool.call(background_input, task_context)
+                raise AssertionError("sandboxed Task Bash must not background")
+            except ValueError as error:
+                assert "parent handle-adoption permission" in str(error)
+            store_path = os.path.join(sandbox_root, "worker.db")
+            task_store = Store(store_path)
+            task_context.session_id = "sandboxed-worker-session"
+            task_context.project_root = sandbox_root
+            task_context.agent_id = "sandboxed-worker"
+            task_context.agent_type = "task_worker"
+            task_context.task_handle_adoption_allowed = True
+            task_context.file_scope = SimpleNamespace(
+                project_root=sandbox_root,
+                read_paths=frozenset({large_path}),
+                write_paths=frozenset({large_path}),
+                execution_path=lambda _tool, path: path,
+            )
+            task_context._store = task_store
+            task_source = os.path.join(sandbox_root, "input.txt")
+            with open(task_source, "w", encoding="utf-8") as source:
+                source.write("original")
+            task_context.file_scope.read_paths = frozenset({task_source})
+            task_context.file_scope.write_paths = frozenset({task_source})
+            first_handle = await BashTool.call(
+                BashInput(
+                    command='printf changed > "$WORKFLOW_ROOT/input.txt"; sleep 60',
+                    timeout=60_000,
+                    run_in_background=True,
+                ),
+                task_context,
+            )
+            second_handle = await BashTool.call(
+                BashInput(
+                    command="sleep 60",
+                    timeout=60_000,
+                    run_in_background=True,
+                ),
+                task_context,
+            )
+            manager = task_context._background_task_manager
+            first_id = first_handle.data["background_task"]["task_id"]
+            second_id = second_handle.data["background_task"]["task_id"]
+            first_workspace = manager._sandbox_workspaces[first_id]
+            second_workspace = manager._sandbox_workspaces[second_id]
+            assert first_workspace is not second_workspace
+            assert first_workspace.name != second_workspace.name
+            for _ in range(100):
+                with open(os.path.join(first_workspace.name, "input.txt"), encoding="utf-8") as changed:
+                    if changed.read() == "changed":
+                        break
+                await asyncio.sleep(0.01)
+            assert open(task_source, encoding="utf-8").read() == "original"
+            await manager.stop(first_id, owner_agent_id="sandboxed-worker")
+            assert not os.path.exists(first_workspace.name)
+            assert os.path.isdir(second_workspace.name)
+            await manager.stop(second_id, owner_agent_id="sandboxed-worker")
+            assert not os.path.exists(second_workspace.name)
+            await manager.close()
+            task_store.close()
     print("✅ Sandboxed workflow output stays in memory OK")
 
     print("\n🎉 All bash.py tests passed")

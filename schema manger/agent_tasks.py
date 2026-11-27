@@ -801,6 +801,22 @@ def _task_prompt(
         if task.write_files else
         "This is a read-only task. Do not modify files."
     )
+    if task.sandboxed_bash and task.adopt_handles:
+        bash_note = (
+            "Sandboxed Bash is available only in a disposable copy of your declared "
+            "files. It has no network or credentials, and writes never reach the "
+            "project. A background handle may survive this worker only because the "
+            "parent explicitly allowed adoption; the parent must call TaskAdopt "
+            "before its short grace period expires, or the handle is stopped."
+        )
+    elif task.sandboxed_bash:
+        bash_note = (
+            "Foreground Bash is available only in a disposable copy of your "
+            "declared files. It has no network or credentials, writes never reach "
+            "the project, and backgrounding is disabled."
+        )
+    else:
+        bash_note = "Bash, Monitor, and MCP tools are unavailable to this worker."
     recovery_note = (
         f"Recovery of failed or blocked node: {task.recovery_of}\n\n"
         if task.recovery_of else ""
@@ -833,6 +849,7 @@ def _task_prompt(
         f"Acceptance checks:\n{acceptance}\n\n"
         f"Required dependency output schemas:\n{dependency_schemas}\n\n"
         f"Output JSON Schema:\n{json.dumps(task.output_schema) if task.output_schema else '(none)'}\n\n"
+        f"Shell capability: {bash_note}\n\n"
         f"Dependency outputs (JSON, keyed by task ID):\n"
         f"{_dependency_context(dependencies)}\n\n"
         f"Budget: {budget.max_input_tokens} input tokens, {budget.max_tokens} output "
@@ -888,6 +905,7 @@ def _child_context(
     child.messages = []
     child.agent_id = task.id
     child.agent_type = "task_worker"
+    child.task_handle_adoption_allowed = task.adopt_handles
     child.parent_agent_id = getattr(parent, "agent_id", None)
     child.parent_session_id = getattr(parent, "session_id", None)
     child.parent_session_chain = [
@@ -1084,8 +1102,21 @@ async def _run_child_task(
     previous_request: TaskResultEnvelope | None = None,
 ) -> TaskResultEnvelope:
     budget = budget_override or task.budget
-    allowed = WRITE_WORKER_TOOLS if task.write_files else READ_ONLY_WORKER_TOOLS
-    child = _child_context(parent, task, scope, allowed, run_id)
+    if task.adopt_handles:
+        from background_tasks import get_background_task_manager
+
+        get_background_task_manager(parent)
+    allowed = set(WRITE_WORKER_TOOLS if task.write_files else READ_ONLY_WORKER_TOOLS)
+    sandbox_workspace = None
+    if task.sandboxed_bash:
+        from os_sandbox import materialize_task_sandbox
+
+        sandbox_workspace = materialize_task_sandbox(scope)
+        allowed.add("Bash")
+    child = _child_context(parent, task, scope, frozenset(allowed), run_id)
+    if sandbox_workspace is not None:
+        child.task_sandbox_root = sandbox_workspace.name
+        child.task_sandbox_workspace = sandbox_workspace
     if model_override is not None:
         child.model_override = model_override
     base_prompt = getattr(parent, "rendered_system_prompt", None)
@@ -1199,6 +1230,7 @@ async def _run_child_task(
                     child.abort_controller.abort("token_budget")
 
     query_task = asyncio.create_task(consume_query())
+    preserved_handles: set[str] = set()
     try:
         done, _ = await asyncio.wait(
             {query_task}, timeout=budget.max_seconds,
@@ -1218,6 +1250,13 @@ async def _run_child_task(
             child.abort_controller.abort("worker_cancelled")
             query_task.cancel()
             await asyncio.gather(query_task, return_exceptions=True)
+        from background_tasks import close_owned_task_managers
+
+        try:
+            preserved_handles = await close_owned_task_managers(child)
+        finally:
+            if sandbox_workspace is not None:
+                sandbox_workspace.cleanup()
 
     if terminal is None or terminal.reason != "completed":
         if child.abort_controller.reason == "tool_error_budget":
@@ -1244,6 +1283,18 @@ async def _run_child_task(
             break
     if final_text is None:
         raise RuntimeError("Worker completed without a text result")
+
+    adoption_notice = None
+    if preserved_handles:
+        adoption_notice = (
+            "Active sandboxed Bash handles await explicit parent adoption for at most "
+            f"120 seconds: {', '.join(sorted(preserved_handles))}. Use TaskList with "
+            "include_children=true, then call TaskAdopt before the grace period expires."
+        )
+
+    def combine_diagnostics(existing: str | None) -> str | None:
+        parts = [part for part in (existing, adoption_notice) if part]
+        return "\n".join(parts) if parts else None
 
     worker_usage = measured_usage()
     if worker_usage.input_tokens > budget.max_input_tokens:
@@ -1279,7 +1330,7 @@ async def _run_child_task(
             output=request.output,
             expansion_request=expansion_request,
             usage=worker_usage,
-            diagnostics=request.diagnostics,
+            diagnostics=combine_diagnostics(request.diagnostics),
         )
 
     output: dict[str, Any] = {}
@@ -1389,6 +1440,7 @@ async def _run_child_task(
         artifacts=artifacts,
         usage=usage,
         verification=verification,
+        diagnostics=adoption_notice,
     )
     return envelope
 
@@ -2004,6 +2056,7 @@ def _outcome_payload(outcome: TaskOutcome) -> dict[str, Any]:
         "status": outcome.status.value,
         "summary": envelope.summary,
         "output": envelope.output,
+        "diagnostics": envelope.diagnostics,
         "artifacts": [artifact.model_dump() for artifact in envelope.artifacts],
         "usage": envelope.usage.model_dump(),
         "models_used": envelope.models_used,
