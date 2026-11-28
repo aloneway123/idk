@@ -1,0 +1,1172 @@
+Still unverified or gated: live server interoperability and which configured servers advertise Tasks, Streamable HTTP resume/reinitialization, MCP task-status notificationsr, child-handle adoption/quotas, and sandboxing. Workers still receive no Bash, Monitor, or MCP tools. No live calls, Phase 0 command checks, or evaluation were run.
+
+- expct lieve tesing and evalutiaon plan and imeplent thes enothign should be remianing 
+Understood: no Phase 0, no live provider/MCP calls, and no evaluation. I’ll close the remaining implementation gaps with offline tests only; I’ll keep live-server/platform claims clearly unverified rather than treating a fake server as live validation. I’m restarting from the current code and mapping the sandbox and ownership boundaries first.
+
+Updated todo list
+
+I’ve reset the checklist to the offline work only. First I’m examining the existing bubblewrap/prlimit sandbox and worker tool filtering; that determines whether adding child capabilities can reuse a proven boundary or would require unsafe new authority.
+
+Searched for regex `READ_ONLY_WORKER_TOOLS|WRITE_WORKER_TOOLS|allowed_tool_names|BashTool|MonitorTool` (`**/schema manger/{agent_tasks.py,tools/*.py,tool.py}`), 14 results
+
+Searched for regex `build_readonly_sandbox_command|sandbox` (`**/schema manger/test_workflows.py`), 20 results
+
+Read 
+
+Read , lines 500 to 590
+
+Read 
+
+The existing sandbox is Linux-only, network-isolated, read-only, and fails closed; that’s a useful base, but it cannot yet safely expose Bash to Task workers because worker writes need to flow through declared-file staging. I’m checking TaskSpec and tool-registration plumbing now; I’ll add an explicit opt-in sandboxed Bash capability that uses only the worker’s declared scope, leaving Monitor/MCP parent-only.
+
+Searched for regex `class TaskSpec|read_files|write_files|non_goals|model_validator` (`**/schema manger/agent_contracts.py`), 10 results
+
+Read , lines 45 to 90
+
+Read , lines 1070 to 1140
+
+Read , lines 820 to 900
+
+Read , lines 1 to 240
+
+The worker contract has no capability field today, and the Bash tool checks its background-launch branch before its sandbox branch; that means simply adding Bash to worker allowlists would be unsafe. I’ll fix that ordering first, then add an explicit `sandboxed_bash` TaskSpec opt-in whose shell receives only a temporary snapshot of declared files, with no backgrounding, network, credentials, or write-back.
+
+Read , lines 1 to 175
+
+Searched for regex `class BashInput|def _validate_input|def _check_permissions|workflow_sandbox_root` (`**/schema manger/tools/bash.py`), 6 results
+
+Read , lines 250 to 375
+
+Read , lines 805 to 925
+
+Read , lines 180 to 245
+
+Read , lines 50 to 110
+
+Generating patch (98 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_workflows.py
+
+The existing workflow sandbox tests still pass after adding the disposable snapshot profile. Next I’m wiring an explicit TaskSpec opt-in and a worker-context sandbox path; Task Bash will be foreground-only, networkless, limited to at most 100 declared non-credential files/32 MiB, and all writes stay inside the disposable snapshot.
+
+Generating patch (29 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (26 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
+
+The Task worker integration tests still pass, and the opt-in remains off by default. I’m now connecting Bash itself to the new sandbox root and closing the direct-call/background bypass so a worker cannot escape through the managed-process branch.
+
+Generating patch (54 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_bash.py
+Tool execution failed with exit code 1
+
+The Bash test found one leftover reference to the old `workflow_sandboxed` local after I generalized it to `sandbox_root`; the test stops on that local wiring error. I’m locating that reference and will rerun the same Bash test.
+
+Searched for text `workflow_sandboxed` (`**/schema manger/tools/bash.py`), 1 result
+
+Read , lines 635 to 660
+
+Generating patch (6 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_bash.py
+
+The ordinary Bash and workflow tests pass again, including the direct sandbox/background guard. The worker capability now exists only behind `TaskSpec.sandboxed_bash`; I’m adding test coverage for sandbox materialization, credential rejection, and proving shell edits stay in the disposable snapshot rather than the project/staging tree.
+
+Read , lines 1 to 45
+
+Read , lines 145 to 210
+
+Read , lines 250 to 360
+
+Read , lines 1 to 240
+
+The new capability is intentionally narrow: workers may run foreground commands against a disposable, writable copy of declared files, but no project writes are copied back and backgrounding is rejected. I’m adding an actual local bubblewrap test that mutates the snapshot, proves the original file is unchanged, and verifies undeclared host files stay inaccessible.
+
+Read , lines 35 to 105
+
+Generating patch (61 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_workflows.py
+
+The local sandbox integration test passes: it can mutate its snapshot, cannot read `passwd`, and rejects `.env`-style inputs; the project file remains unchanged. I’m adding the contract-level checks next: sandboxed Bash must be opt-in, require declared files, reject credentials, and only appear in the worker’s allowed-tool set when requested.
+
+Searched for regex `worker_tools\[|AgentTasksInput\(|"id": "` (`**/schema manger/test_agent_tasks.py`), 83 results
+
+Searched for regex `sandboxed_bash|READ_ONLY_WORKER_TOOLS|BashTool` (`**/schema manger/test_*.py`), 19 results
+
+Read , lines 240 to 430
+
+Read , lines 430 to 610
+
+Generating patch (6 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (29 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
+Tool execution failed with exit code 1
+
+The Task integration test no longer reached its later assertions because the first worker’s new sandbox setup caused the DAG run to terminate early. I’m checking how that test creates its source files and scopes them; I’ll fix the fixture or sandbox input path based on the actual failure rather than changing the expected Task outcomes.
+
+Searched for regex `first_path|second_path|worker_tools\["first"\]` (`**/schema manger/test_agent_tasks.py`), 12 results
+
+Read , lines 395 to 565
+
+The test’s first and second declared files were path-only fixtures; they never existed on disk, which was acceptable before sandbox materialization but correctly rejected by the new boundary. I’m creating the fixture contents so the worker snapshot has real declared inputs, then I’ll rerun the Task integration test.
+
+Generating patch (12 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
+
+The Task integration test now passes with a real source file in the disposable worker snapshot, and it confirms Bash appears only on the opted-in worker while Monitor stays absent. I’m adding the last contract-level checks for default-off behavior and background rejection, then I’ll run the full offline suite and revise the handoffs to reflect the sandboxed opt-in accurately.
+
+Read , lines 45 to 82
+
+Read 
+
+Read , lines 1 to 55
+
+Read , lines 285 to 351
+
+Generating patch (31 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (20 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_bash.py
+
+The opt-in is working at the contract and allowlist level, but I also want the worker prompt to state the sandbox’s limits plainly; otherwise the model may treat “Bash available” as unrestricted. I’m checking the task prompt builder and background-manager launch path before I decide whether any child process handles can safely be offered under this sandbox.
+
+Searched for regex `def _task_prompt|Sandboxed Bash|file scope|non_goals` (`**/schema manger/agent_tasks.py`), 9 results
+
+Searched for regex `MAX_ACTIVE_TASKS|max_active|max_output_bytes|timeout_ms` (`**/schema manger/background_tasks.py`), 34 results
+
+Read , lines 310 to 455
+
+Read 
+
+Searched for regex `sandboxed_bash|allow.*sandbox|TaskSpec.*json_schema|TaskSpec` (`**/schema manger/test_agent_tasks.py`), 17 results
+
+Read , lines 755 to 865
+
+Read , lines 440 to 510
+
+The bounded worker sandbox can support real background handles safely if the parent opts in: processes stay inside the same disposable no-network snapshot, with per-child count/runtime/output caps, and are killed at worker exit unless the parent explicitly adopts them during a short grace window. I’m implementing that explicit contract rather than making sandboxed backgrounding an implicit side effect.
+
+Searched for regex `TaskForgetTool|TaskStopTool|TaskListTool` (`**/schema manger/**/*.py`), 13 results
+
+Searched for regex `tools.task_control|TaskControl|TaskList` (`**/schema manger/{main.py,chainlit_app.py,ui.py,tool_orchestration.py,query.py,*.py}`), 15 results
+
+Read , lines 1435 to 1630
+
+Read 
+
+Generating patch (24 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (25 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (29 lines) in 
+
+
+```
+
+```
+The Task contract now has a separate `adopt_handles` opt-in, and the worker prompt distinguishes foreground sandboxed Bash from the adoption-enabled mode. I’m adding the manager-side quotas and disposable workspace lifetime next; adoption will preserve only a specifically authorized child handle for a bounded grace period.
+
+Generating patch (96 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (44 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (42 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (8 lines) in 
+
+
+```
+
+```
+Child background Bash is now a separate, parent-authorized mode: at most six handles, two-minute deadlines, ten MiB output per handle, and each process runs inside the disposable sandbox. I’m implementing the adoption grace and parent approval tool now; unless that explicit action happens within two minutes, the worker’s handles are stopped when its run ends.
+
+Searched for regex `sandbox_workspace|def close_owned_task_managers|async def close\(|def _watch\(|def stop\(` (`**/schema manger/background_tasks.py`), 9 results
+
+Read , lines 1080 to 1215
+
+Read , lines 1600 to 1710
+
+Read , lines 48 to 95
+
+Read , lines 1740 to 1835
+
+Generating patch (99 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (55 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (16 lines) in 
+
+
+```
+
+```
+The manager now preserves only authorized handles, starts a two-minute adoption timer, and still tears down everything else deepest-first. I fixed the teardown path so preserved timers don’t block worker completion; I’m running the focused process suite now before adding the parent-facing adoption command.
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+
+The existing process lifecycle suite remains green with the new preserve/expiry path. I’m adding the explicit parent-only `TaskAdopt` tool now; it will require approval, accept only a direct descendant’s opt-in handle during the grace period, and only change ownership/notification—not the sandbox or process permissions.
+
+Generating patch (57 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (85 lines) in 
+
+
+```
+
+```
+
+
+Apply Patch
+
+Continue to iterate?
+[object Object]
+
+Made changes.
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+
+The parent-only adoption command is registered and the existing task controls still pass. I’m adding the end-to-end permission test now: a child creates a sandboxed handle, worker teardown leaves it alive only in the authorized adoption window, the parent approves `TaskAdopt`, then can list and stop it as a descendant.
+
+Generating patch (82 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+
+Searched for regex `sandboxed_bash|adopt_handles|task_handle_adoption_allowed|build_task_sandbox_command` (`**/schema manger/**/*.py`), 25 results
+
+Read , lines 115 to 137
+
+Read , lines 1 to 225
+
+Generating patch (8 lines) in 
+
+Searched for regex `TaskList\(limit|TaskStop\(task_id|TaskForget\(task_id` (`**/schema manger/main.py`), 3 results
+
+Generating patch (8 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (28 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (18 lines) in 
+
+Generating patch (9 lines) in 
+
+
+```
+
+```
+
+
+Read , lines 70 to 155
+
+Generating patch (51 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+
+Parent adoption and child quotas are now tested end to end: unapproved workers cannot launch handles, the limits are six handles/ten MiB/120 seconds, the parent must approve adoption, and stopping remains scoped to descendants. I’m adding the remaining fail-closed cases for unknown/unadoptable handles and verifying worker background Bash requires both sandboxing and the explicit adoption flag.
+
+Generating patch (20 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (16 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (60 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+Tool execution failed with exit code 1
+
+The new adoption-grace test passes, but it changed the timing/order of the final stop assertion: the parent stop is no longer seeing the adopted record in the expected state. I’m checking the exact test order and manager cache path before adjusting either implementation or fixture.
+
+Read , lines 180 to 250
+
+Read , lines 1690 to 1775
+
+Read , lines 1810 to 1865
+
+The failed assertion reveals a real edge: root agents use `agent_id=None`, so checking `adopted_by_agent_id is not None` mistakes a valid root adoption for no adoption. I’m changing the persisted contract to carry an explicit `adopted` boolean, then I’ll rerun the same ownership test.
+
+Generating patch (26 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+Tool execution failed with exit code 1
+
+The explicit adoption flag fixed the root-ID ambiguity, but the parent-stop assertion still fails. I’m exposing the actual tool result in the test failure so I can tell whether the routing rejected the adopted record or whether its process already ended.
+
+Generating patch (6 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+Tool execution failed with exit code 1
+
+The result shows the handle timed out naturally before the parent-stop assertion; the test’s ten-second deadline was too short for the expanded offline setup. I’m increasing only that fixture’s runtime so it remains active until the parent explicitly stops it.
+
+Generating patch (9 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+Tool execution failed with exit code 1
+
+The adopted child now survives long enough, but the original parent test process also had a five-second timeout and expired before its later stop assertion. I’m extending that fixture too; the implementation is behaving correctly by reporting timed-out handles rather than pretending they were cancelled.
+
+Generating patch (14 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+
+The ownership path now behaves as intended in tests: direct parents can adopt only explicitly authorized child handles, unadopted handles stop with `owner_ended`, and adopted handles stay sandboxed and parent-stoppable. The child caps and depth-one limit are enforced by manager creation; I’m checking the model-facing prompts and cleanup controls next so the exposed tools match these rules.
+
+Generating patch (67 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (18 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (18 lines) in 
+
+Read , lines 220 to 260
+
+Generating patch (14 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+
+The adopted-handle lifecycle now includes the full parent path: approve adoption, list/stop the descendant, then forget it through the original child manager and delete its output. The focused control test passes. I’m now testing that sandboxed background Bash actually launches through bubblewrap, survives worker teardown only when opted in, and releases its snapshot after stop/completion.
+
+Generating patch (13 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
+
+Generating patch (23 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (13 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (9 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+Tool execution failed with exit code 1
+
+The snapshot-lifetime change exposed another Task integration failure before the `combine` node; it isn’t yet clear whether a child cleanup exception or a sandboxed fixture result caused it. I’m changing the focused assertion to include the persisted run outcomes so the next run identifies the failing node directly.
+
+Generating patch (14 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
+Tool execution failed with exit code 1
+
+The diagnostic pinpoints a syntax error in the manager module at line 1928, which prevented every worker from starting. I’m correcting that indentation and rerunning `test_agent_tasks.py` immediately.
+
+Read , lines 1910 to 1942
+
+Generating patch (7 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
+
+The Task worker suite is green again. The earlier “no combine” signal was entirely caused by the indentation error; the added detailed assertion can stay as useful failure diagnostics. I’m rerunning background lifecycle and task-control tests together now to verify the adoption timer and manager cleanup after that fix.
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+
+Generating patch (13 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (15 lines) in 
+
+Read , lines 75 to 98
+
+Read , lines 330 to 352
+
+Read , lines 555 to 575
+
+Searched for regex `worker_tools|if task_id == "first"|TaskAdopt` (`**/schema manger/test_agent_tasks.py`), 7 results
+
+Read , lines 355 to 373
+
+Read , lines 585 to 600
+
+Read , lines 96 to 112
+
+The adopted sandbox lifetime is now asserted at the process-manager level: it remains present after child exit and is removed when the parent stops the handle. I’m adding the complementary case that a non-adopted Task worker’s snapshot is deleted immediately on worker completion.
+
+Generating patch (20 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
+
+Generating patch (6 lines) in 
+
+
+```
+
+```
+The worker/parent adoption tests now pass, including snapshot retention and cleanup. I found one edge before calling this done: multiple background commands from one worker must each own their own snapshot, or the first command to finish could delete files another command is still using. I’m adding per-handle snapshots and cleaning the worker’s base snapshot unconditionally.
+
+Generating patch (52 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (11 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (8 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_bash.py && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+Tool execution failed with exit code 1
+
+The combined validation stopped in `test_bash.py` because the test still expected the old generic sandbox error text; the tool correctly returns the new explicit “parent adoption required” message. I’m updating that assertion and rerunning the same three tests.
+
+Generating patch (10 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_bash.py && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+
+The three focused suites are green. I’m adding one final real-process test for the subtle multi-handle case: each sandboxed background command gets a separate snapshot, so stopping one handle cannot remove the workspace used by another.
+
+Generating patch (66 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_bash.py
+
+The two-handle sandbox test passes: the first command can modify only its own snapshot, the project file stays unchanged, and stopping it cleans only that snapshot while the second handle continues. I’m now examining the installed SDK’s notification and Streamable HTTP recovery hooks so I can finish those protocol gaps offline instead of guessing at library behavior.
+
+Ran terminal command: from mcp import ClientSession; from mcp.client.streamable_http import streamable_http_client; import inspect; print("ClientSession", inspect.signature(ClientSession)); print("ClientSession source", inspect.getsourcefile(ClientSession)); print("streamable_http", inspect.signature(streamable_http_client)); print("streamable source", inspect.getsourcefile(streamable_http_client))
+
+Ran terminal command: from mcp.client.session import ClientSession; import inspect; print(inspect.getsource(ClientSession._received_notification)); print(inspect.getsource(ClientSession.__init__)); print(inspect.getsource(ClientSession.send_notification))
+
+Ran terminal command: from mcp.client import session, streamable_http; import inspect; print("session file",session.__file__); print("http file",streamable_http.__file__); s=inspect.getsource(session); print("message_handler refs",[(i+1,line.strip()) for i,line in enumerate(s.splitlines()) if "message_handler" in line or "TaskStatus" in line]); h=inspect.getsource(streamable_http); print("recovery refs",[(i+1,line.strip()) for i,line in enumerate(h.splitlines()) if any(x in line.lower() for x in ("last-event-id","resum","404","session"))][:80])
+
+The installed SDK already implements SSE resumption with `Last-Event-ID`, reconnects, and handles a session-terminated 404 by returning an error to the in-flight request. It does not appear to transparently reinitialize the MCP session for that request, so I’m reading those exact branches and the task-status notification callback before implementing our own one-retry boundary.
+
+Read 
+
+Read 
+
+Read 
+
+Read 
+
+The SDK’s own Streamable HTTP transport already resumes interrupted SSE streams; our one-shot reconnect/reinitialize path handles a session-bearing 404 without replaying task creation. Its `ClientSession` also exposes a generic server-notification handler, so I can wire task-status notifications to wake the existing bounded poller rather than replacing polling with an untrusted status message.
+
+Ran terminal command: from mcp import types; import inspect; print(inspect.getsource(types.TaskStatusNotificationParams)); print(inspect.getsource(types.TaskStatusNotification)); print(inspect.getsource(types.TaskStatus))
+Tool execution failed with exit code 1
+
+Generating patch (38 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (16 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (34 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (20 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (39 lines) in 
+
+The notification hook is in place at the SDK owner task, and the manager now waits on a notification or falls back to the server’s bounded poll interval. I hit a patch-context mismatch while wiring callbacks into the two MCP launch/recovery sites; I’m splitting that edit into smaller local changes.
+
+Searched for regex `async def _task_request|recover_remote_mcp_tasks\(|start_remote_mcp_task\(` (`**/schema manger/mcp_runtime.py`), 3 results
+
+Generating patch (19 lines) in 
+
+
+```
+
+```
+
+
+Read , lines 965 to 1005
+
+Read , lines 1005 to 1023
+
+Generating patch (12 lines) in 
+
+
+```
+
+```
+
+
+Continue to iterate?
+[object Object]
+
+Made changes.
+Read , lines 1480 to 1528
+
+Generating patch (12 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+Tool execution failed with exit code 1
+
+The MCP suite caught a test-double compatibility issue: an existing fake `ClientSession` constructor didn’t accept the SDK’s new `message_handler` argument. I’m updating that fake to capture the callback and then will test actual TaskStatusNotification delivery through it.
+
+Searched for regex `fake_client_session|original_client_session|ClientSession =` (`**/schema manger/test_mcp_runtime.py`), 11 results
+
+Read , lines 270 to 310
+
+Generating patch (10 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
+Tool execution failed with exit code 1
+
+The main fake factory is fixed; a second fake class inherits `FakeSession` directly and also needs to accept the keyword. I’m widening the base fake constructor so all tests exercise the same notification-handler interface, then rerunning MCP tests.
+
+Generating patch (9 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
+
+The MCP runtime suite is green again with the SDK notification handler accepted by every fake session. I’m verifying how the SDK dispatches server notifications; if `TaskStatusNotification` bypasses `message_handler`, I’ll wire the callback at the actual notification hook rather than leave a test-only path.
+
+Ran terminal command: from mcp.shared.session import BaseSession; import inspect; s=inspect.getsource(BaseSession); print("\n".join(f"{i+1}: {line}" for i,line in enumerate(s.splitlines()) if "_received_notification" in line or "_handle_incoming" in line or "notification" in line and "await" in line))
+
+Ran terminal command: from mcp import types; print(types.TaskStatus); print(types.TaskStatusNotification.model_fields); print(types.TaskStatusNotificationParams.model_fields); print(types.ServerNotification)
+
+Generating patch (39 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
+Tool execution failed with exit code 1
+
+The notification reached the right code path, but the capability-test session wasn’t stored in the shared fake-session list, so the test couldn’t invoke its captured handler. I’m registering that specific fake instance in the fixture and rerunning the MCP suite.
+
+Generating patch (10 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
+Tool execution failed with exit code 1
+
+Generating patch (7 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
+
+Searched for regex `MCP_CALL_TIMEOUT_SECONDS|TaskStatusNotification|_task_request` (`**/schema manger/test_mcp_runtime.py`), 10 results
+
+Read , lines 180 to 255
+
+Read , lines 190 to 230
+
+Read , lines 315 to 430
+
+The SDK dispatch path does deliver task-status notifications through `message_handler`; the MCP test now confirms a matching active task wakes the connection’s notification waiter. I’m adding the last manager-level check that such a notification accelerates polling, while an absent notification still falls back to the advertised interval.
+
+Generating patch (57 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
+
+Generating patch (27 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
+
+The offline MCP protocol cases now pass: a session-style HTTP 404 causes one reconnect/reinitialize for status polling, task creation is never replayed after ambiguity, and status notifications wake bounded polling. The SDK handles SSE `Last-Event-ID` resumption; our remaining check is against its adapter with a local fake transport, not a live server. I’m now reconciling the docs and adding the missing explicit adoption instructions/capabilities before the final ripple pass.
+
+Checked , , , , , , , , , , , , no problems found
+
+Searched for regex `import main|from main|register\(TaskList|TaskAdopt` (`**/schema manger/{chainlit_app.py,ui.py,main.py,*.py}`), 18 results
+
+Searched for regex `MCP calls remain foreground|no Tasks client methods|child-owned process control|MCP Tasks backgrounding|TaskAdopt` (`**/memory/{plan_mode.md,schema-manager-overview.md,copy.txt}`), 5 results
+
+Read , lines 1 to 30
+
+Read , lines 165 to 180
+
+Read , lines 1 to 28
+
+Read , lines 420 to 435
+
+The implementation now covers the offline ownership gaps: Task workers can opt into sandboxed Bash, background only with explicit adoption permission, and the parent must approve `TaskAdopt`; handles otherwise stop at worker exit or after the 120-second window. Child limits are enforced at manager creation. I’m adding the last command-level assertion that the real Bash wrapper reads/writes only its per-handle snapshot, then I’ll refresh the handoffs and run all offline tests.
+
+Read , lines 325 to 385
+
+Read , lines 385 to 419
+
+Generating patch (10 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (22 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (12 lines) in 
+
+
+```
+
+```
+
+
+Read , lines 1205 to 1320
+
+Read , lines 1320 to 1375
+
+The roadmap status is being corrected now. One usability gap remains in adoption: the parent can list descendant handles, but the worker’s Task result should also surface the pending handle IDs directly. I’m wiring those IDs into runtime diagnostics so the parent model can decide whether to call `TaskAdopt` during the grace period.
+
+Searched for regex `def _outcome_payload|diagnostics|TaskResultEnvelope` (`**/schema manger/agent_tasks.py`), 25 results
+
+Read , lines 1480 to 1555
+
+Read , lines 1360 to 1440
+
+Read , lines 240 to 286
+
+Read , lines 2000 to 2050
+
+The parent adoption command works, but successful Task outcomes currently omit `TaskResultEnvelope.diagnostics`, so the parent may not see the pending handle IDs. I’m adding a runtime-generated, bounded adoption notice to the Task result and serializing it for successful nodes.
+
+Generating patch (39 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (7 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (11 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
+
+Successful Task results now include the pending handle IDs in runtime diagnostics, and the parent manager registry is guaranteed to share child-manager references for adoption. I’m adding an end-to-end Task test that actually launches sandboxed background Bash, checks the ID is surfaced to the parent, and cleans it up afterward.
+
+Generating patch (43 lines) in 
+
+Read , lines 100 to 115
+
+Read , lines 360 to 400
+
+Read , lines 545 to 565
+
+Read , lines 585 to 610
+
+Read , lines 570 to 590
+
+The Task result path can surface adoption IDs through diagnostics, and the parent registry is now shared before child creation. My first test patch had stale surrounding context, so I’ve narrowed the exact insertion points and am adding the real sandboxed-handle case in two small edits.
+
+Generating patch (26 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (20 lines) in 
+
+
+```
+
+```
+
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
+
+The Task integration now proves the full handoff: a worker starts sandboxed background Bash, its result reports the handle ID, the parent can find it, and the test stops it cleanly. I’m checking the runtime’s HTTP client construction next to determine whether a fully local ASGI test can exercise SDK stream resume/404 reinitialization without any external connection.
+
+Searched for regex `StreamableHTTP|resume|last_event|AsyncClient\(|_open_remote_transport` (`**/schema manger/test_mcp_runtime.py`), 2 results
+
+Read , lines 1070 to 1135
+
+Read , lines 285 to 315
+
+Read , lines 195 to 245
+
+Read , lines 1135 to 1215
+
+The installed SDK’s receive loop supports generic server notifications, and the task-status waiter is covered by fake tests. The only protocol item still needing an offline integration test is Streamable HTTP resume behavior; I’m updating current handoffs to reflect the new sandboxed Bash, adoption window, quotas, and notification handling, while leaving live-server/platform verification explicitly unclaimed.
+
+Generating patch (21 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (12 lines) in 
+
+
+```
+
+```
+The parent now receives pending handle IDs, and each handle’s sandbox is isolated per process. I’m adding an explicit `awaiting_adoption` lifecycle state so a live child process is never displayed as simply completed while waiting for the parent’s decision; I’ll propagate it through persistence, listing, timeout, and stop paths.
+
+Searched for regex `"queued", "running"|"cancel_requested", "cancelling"|"cancel_failed"` (`**/schema manger/background_tasks.py`), 29 results
+
+Searched for regex `"queued", "running"|"cancel_requested", "cancelling"|"cancel_failed"` (`**/schema manger/store.py`), 4 results
+
+Searched for regex `"queued", "running"|"cancel_requested", "cancelling"|"cancel_failed"` (`**/schema manger/tools/task_control.py`), 2 results
+
+Generating patch (42 lines) in 
+
+
+```
+
+```
+
+
+Read , lines 615 to 642
+
+Read , lines 765 to 795
+
+Read , lines 1340 to 1390
+
+Read , lines 400 to 430
+
+Generating patch (36 lines) in 
+
+Generating patch (10 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (10 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (10 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (18 lines) in 
+
+Generating patch (10 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (9 lines) in 
+
+
+```
+
+```
+
+
+Searched for text `"queued", "running", "cancel_requested"` (`**/schema manger/background_tasks.py`), 4 results
+
+Generating patch (15 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (15 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (8 lines) in 
+
+
+```
+
+```
+
+
+Generating patch (10 lines) in 
+
+
+```
+
+```
+`awaiting_adoption` is now an explicit active state across manager quotas, Store persistence, TaskList, TaskStop, and forget protection. That prevents a live process awaiting its parent from appearing completed or being pruned; I’m running the focused ownership/control tests before revising the docs again.
+
+Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
+
+The new adoption state passes process, task-control, and worker integration tests. I’m building the last protocol test entirely in-process: a local fake MCP Streamable HTTP server with a restart/404 sequence, so we can exercise the installed transport’s SSE recovery without contacting a configured server.
+
+Ran terminal command: import mcp.server.streamable_http as h; import inspect; print(h.__file__); print([name for name in dir(h) if "Session" in name or "Manager" in name]); print(inspect.signature(h.StreamableHTTPSessionManager)); import mcp.server.lowlevel as l; print([name for name in dir(l) if "Server" in name]); print(inspect.signature(l.Server))
+Tool execution failed with exit code 1
+
+Ran terminal command: import mcp.server.streamable_http as h; import mcp.server.lowlevel as l; import inspect; print([name for name in dir(h) if not name.startswith("_")]); print([name for name in dir(l) if not name.startswith("_")]); print(inspect.signature(l.Server))
+
+Ran terminal command: from mcp.server.fastmcp import FastMCP; import inspect; print(inspect.signature(FastMCP)); print([name for name in dir(FastMCP) if "http" in name.lower() or "app" in name.lower() or "run" in name.lower()]); print(inspect.signature(FastMCP.streamable_http_app)); from mcp.server.streamable_http import StreamableHTTPServerTransport; print(inspect.signature(StreamableHTTPServerTransport))
+
+Ran terminal command: from mcp import types; import inspect; print("version", getattr(types,"LATEST_PROTOCOL_VERSION",None)); print(inspect.getsource(types.InitializeResult)); print(inspect.getsource(types.GetTaskResult)); print(inspect.getsource(types.ServerCapabilities))
+
+The current offline gates are now green, and the sandbox/adoption work is in the handoffs. I confirmed the SDK’s exact wire shapes and am adding the final in-process ASGI protocol test: first session returns a task-status 404, the client reconnects/reinitializes once, then successfully polls the same task ID on the new session.
+
+Read , lines 1 to 82
+
+Read , lines 82 to 112
+
+Made changes.
+
+
