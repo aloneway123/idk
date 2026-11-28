@@ -49,7 +49,7 @@ from background_tasks import (
     get_background_task_manager,
     route_process_event_to_context,
 )
-from mcp_runtime import format_connection_error
+from mcp_runtime import format_connection_error, validate_oauth_issuer
 from messages import (
     AssistantMessage, ProgressMessage, ToolResultBlock, ToolResultMessage,
     ToolUseBlock, UserMessage as AgentUserMessage, create_assistant_message,
@@ -153,6 +153,7 @@ def build_server_config(
     oauth_client_metadata_url: str = "",
     oauth_redirect_uri: str = "",
     oauth_client_id: str = "",
+    oauth_issuer: str = "",
     oauth_auth_method: str = "none",
     oauth_secret_env: str = "",
     bearer_env: str = "",
@@ -200,14 +201,21 @@ def build_server_config(
         if redirect:
             oauth_cfg["redirect_uri"] = redirect
         client_id = (oauth_client_id or "").strip()
+        issuer = (oauth_issuer or "").strip()
         secret_env = validate_env_name(oauth_secret_env, "Client secret variable")
         method = oauth_auth_method or "none"
         if client_id:
+            if not issuer:
+                raise ValueError(
+                    "Enter the authorization-server issuer for a pre-registered client."
+                )
+            issuer = validate_oauth_issuer(issuer)
             if method != "none" and not secret_env:
                 raise ValueError("This client auth method needs a client-secret environment variable.")
             oauth_cfg["client_id"] = client_id
+            oauth_cfg["issuer"] = issuer
             oauth_cfg["token_endpoint_auth_method"] = method
-        elif method != "none" or secret_env:
+        elif method != "none" or secret_env or issuer:
             raise ValueError("Enter the pre-registered OAuth client ID, or clear the secret settings.")
         if secret_env:
             oauth_cfg["client_secret_env"] = secret_env
@@ -1147,6 +1155,7 @@ class AgentApp(App):
                                         yield Input(placeholder="Public OAuth client metadata URL (CIMD, optional)", id="mcp-oauth-metadata")
                                         yield Input(placeholder="OAuth redirect URI override (optional)", id="mcp-oauth-redirect")
                                         yield Input(placeholder="Pre-registered OAuth client ID (optional)", id="mcp-oauth-client-id")
+                                        yield Input(placeholder="Authorization server issuer (required with pre-registered client)", id="mcp-oauth-issuer")
                                         yield Select(
                                             [
                                                 ("Public client (no secret)", "none"),
@@ -2546,7 +2555,7 @@ class AgentApp(App):
             return
         for field in (
             "mcp-args", "mcp-env", "mcp-oauth-metadata", "mcp-oauth-redirect", "mcp-oauth-client-id",
-            "mcp-oauth-secret-env", "mcp-bearer-token-env", "mcp-http-headers", "mcp-env-http-headers",
+            "mcp-oauth-issuer", "mcp-oauth-secret-env", "mcp-bearer-token-env", "mcp-http-headers", "mcp-env-http-headers",
         ):
             self.query_one(f"#{field}", Input).value = ""
         self.query_one("#mcp-name", Input).value = preset["name"]
@@ -2768,6 +2777,7 @@ class AgentApp(App):
             oauth_client_metadata_url=self._form_value("#mcp-oauth-metadata"),
             oauth_redirect_uri=self._form_value("#mcp-oauth-redirect"),
             oauth_client_id=self._form_value("#mcp-oauth-client-id"),
+            oauth_issuer=self._form_value("#mcp-oauth-issuer"),
             oauth_auth_method=str(self.query_one("#mcp-oauth-auth-method", Select).value),
             oauth_secret_env=self._form_value("#mcp-oauth-secret-env"),
             bearer_env=self._form_value("#mcp-bearer-token-env"),

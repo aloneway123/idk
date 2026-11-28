@@ -1,6 +1,7 @@
 """test_store.py — no network. Verifies append-only log + DAG + plan."""
 import hashlib
 import os
+import sqlite3
 import stat
 import tempfile
 from pathlib import Path
@@ -189,6 +190,21 @@ def main():
     ) == "uncertain"
     assert store.list_uncertain_tool_executions(sid, tmp)[0]["tool_use_id"] == "tool-call-1"
     print("✅ Side-effect tool calls remain non-replayable after uncertain completion")
+    crash_call_hash = hashlib.sha256(b"external effect before crash").hexdigest()
+    assert store.claim_tool_execution(
+        sid, tmp, "tool-call-crash-window", "Write", crash_call_hash,
+    ) == "claimed"
+    store.close()
+    store = Store(db)
+    assert store.claim_tool_execution(
+        sid, tmp, "tool-call-crash-window", "Write", crash_call_hash,
+    ) == "running"
+    assert any(
+        row["tool_use_id"] == "tool-call-crash-window"
+        and row["state"] == "running"
+        for row in store.list_uncertain_tool_executions(sid, tmp)
+    )
+    print("✅ Running side-effect journal survives reopen and blocks replay")
     for index in range(110):
         store.save_process_task(sid, tmp, {
             "schema_version": "1.0",
@@ -298,6 +314,79 @@ def main():
     assert duplicate_wake is None
     assert len(store.list_process_wake_turns(sid, tmp)) == 1
     assert store.get_process_wake_cursor(sid, tmp, "monitor-task") == 0
+
+    crash_session = "wake-crash-session"
+    crash_monitor_event = {
+        "event_id": "crash-monitor:output:1",
+        "type": "monitor_output",
+        "session_id": crash_session,
+        "task_id": "crash-monitor",
+        "owner_agent_id": None,
+        "sequence": 1,
+        "message": "retain source after failed wake transaction",
+    }
+    crash_completion_record = {
+        "schema_version": "1.0",
+        "task_id": "crash-completion",
+        "type": "local_bash",
+        "status": "completed",
+        "owner_agent_id": None,
+        "completion_event_id": "crash-completion:completion:1",
+        "completion_acknowledged": False,
+        "completion_suppressed": False,
+    }
+    crash_completion_event = {
+        "event_id": "crash-completion:completion:1",
+        "type": "process_completed",
+        "session_id": crash_session,
+        "task_id": "crash-completion",
+        "owner_agent_id": None,
+        "sequence": 1,
+    }
+    store.append_process_event(crash_session, tmp, "crash-monitor", crash_monitor_event)
+    store.save_process_task(crash_session, tmp, crash_completion_record)
+    store.db.execute(
+        "CREATE TRIGGER fail_wake_receipt BEFORE INSERT ON process_wake_receipts "
+        "WHEN NEW.event_id = 'crash-completion:completion:1' "
+        "BEGIN SELECT RAISE(ABORT, 'injected wake persistence failure'); END",
+    )
+    try:
+        store.persist_process_wake(
+            crash_session,
+            tmp,
+            None,
+            [crash_monitor_event, crash_completion_event],
+            lambda _fresh: "injected wake",
+        )
+        raise AssertionError("Injected receipt failure should roll back the wake")
+    except sqlite3.IntegrityError as error:
+        assert "injected wake persistence failure" in str(error)
+    store.db.execute("DROP TRIGGER fail_wake_receipt")
+    assert store.list_process_wake_turns(crash_session, tmp) == []
+    assert store.list_pending_process_events(crash_session, tmp)[0]["event"]["event_id"] == (
+        crash_monitor_event["event_id"]
+    )
+    assert not store.get_process_task(
+        crash_session, tmp, "crash-completion",
+    )["completion_acknowledged"]
+    assert store.db.execute(
+        "SELECT COUNT(*) FROM process_wake_receipts WHERE event_id IN (?, ?)",
+        (crash_monitor_event["event_id"], crash_completion_event["event_id"]),
+    ).fetchone()[0] == 0
+    recovered_wake = store.persist_process_wake(
+        crash_session,
+        tmp,
+        None,
+        [crash_monitor_event, crash_completion_event],
+        lambda _fresh: "recovered wake",
+    )
+    assert recovered_wake is not None
+    assert not store.list_pending_process_events(crash_session, tmp)
+    assert store.get_process_task(
+        crash_session, tmp, "crash-completion",
+    )["completion_acknowledged"]
+    print("✅ Injected wake transaction failure rolls back prompt, receipts, and source acknowledgements")
+
     first_gap_event = {
         **monitor_event,
         "event_id": "monitor-task:output:1",

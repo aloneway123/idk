@@ -51,6 +51,24 @@ async def main():
     )
     assert form_config["bearer_token_env_var"] == "DOCS_API_KEY"
     assert form_config["env_http_headers"] == {"X-API-Key": "DOCS_API_KEY"}
+    pre_registered_config = build_server_config(
+        transport="streamable_http",
+        endpoint="https://mcp.example.test/mcp",
+        oauth_client_id="registered-client",
+        oauth_issuer="https://login.example.test/",
+    )
+    assert pre_registered_config["oauth"]["issuer"] == "https://login.example.test/"
+    for missing_issuer in ("", "http://login.example.test", "https://user:pass@login.example.test"):
+        try:
+            build_server_config(
+                transport="streamable_http",
+                endpoint="https://mcp.example.test/mcp",
+                oauth_client_id="registered-client",
+                oauth_issuer=missing_issuer,
+            )
+            raise AssertionError("Invalid pre-registered OAuth issuer was accepted")
+        except ValueError:
+            pass
     imported = parse_mcp_json(
         '{"mcpServers":{"docs":{"type":"http","url":"https://mcp.example.test/mcp",'
         '"headers":{"Authorization":"Bearer ${DOCS_API_KEY}","X-Tenant":"team"}}}}',

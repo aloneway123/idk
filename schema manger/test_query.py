@@ -1,6 +1,7 @@
 """test_query.py — no network. Scripted responses exercise every transition."""
 import asyncio
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from messages import (
     AssistantMessage, ToolUseBlock, create_assistant_message,
@@ -218,16 +219,29 @@ async def main():
     async def return_compaction(*_args, **_kwargs):
         return {"compaction_result": compact_result, "consecutive_failures": 0}
 
+    captured_requests = []
+
+    async def capture_model_request(**kwargs):
+        captured_requests.append(kwargs["messages"])
+        async for message in base_deps.call_model(**kwargs):
+            yield message
+
     deps = QueryDeps(
-        call_model=base_deps.call_model,
+        call_model=capture_model_request,
         microcompact=base_deps.microcompact,
         autocompact=return_compaction,
         uuid=base_deps.uuid,
     )
+    compact_context = make_ctx()
+    compact_context.mcp_manager = SimpleNamespace(
+        model_directory=lambda: "Fixture server: `mcp__fixture__lookup` (not connected).",
+    )
+    compact_context.active_mcp_tool_names = {"mcp__fixture__lookup"}
+    compact_context.active_mcp_tool_order = ["mcp__fixture__lookup"]
     params = QueryParams(
         messages=[create_user_message("old, large transcript")],
         system_prompt="",
-        tool_use_context=make_ctx(),
+        tool_use_context=compact_context,
         deps=deps,
     )
     events = await _collect(query(params))
@@ -238,7 +252,14 @@ async def main():
         getattr(m, "content", None) == "old, large transcript"
         for m in params.messages
     )
+    assert len(captured_requests) == 1
+    assert any(
+        "Fixture server: `mcp__fixture__lookup`" in str(getattr(message, "content", ""))
+        for message in captured_requests[0]
+    )
+    assert compact_context.active_mcp_tool_names == {"mcp__fixture__lookup"}
     print("✅ Compaction publishes bounded transcript OK")
+    print("✅ MCP directory and activation state survive the compaction boundary")
 
     # ── 9. Rejected tool → completed (denial message to model) ──
     deps = NoopDeps(responses=[

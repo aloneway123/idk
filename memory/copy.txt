@@ -1,239 +1,292 @@
-Still unverified or gated: live server interoperability and which configured servers advertise Tasks, Streamable HTTP resume/reinitialization, MCP task-status notificationsr, child-handle adoption/quotas, and sandboxing. Workers still receive no Bash, Monitor, or MCP tools. No live calls, Phase 0 command checks, or evaluation were run.
+The revised assessment adds two concrete gaps the earlier paste underplayed: the app discards MCP `InitializeResult.instructions`, and a later `ToolSearch` clears the prior active-tool set instead of accumulating it. Conversely, connection readiness is already awaited inside `ToolSearch` with a bounded connect timeout, so a separate wait tool is not obviously needed. I’m checking the exact prompt/error and descriptor-collision paths before prioritizing the findings.
 
-- expct lieve tesing and evalutiaon plan and imeplent thes enothign should be remianing 
-Understood: no Phase 0, no live provider/MCP calls, and no evaluation. I’ll close the remaining implementation gaps with offline tests only; I’ll keep live-server/platform claims clearly unverified rather than treating a fake server as live validation. I’m restarting from the current code and mapping the sandbox and ownership boundaries first.
+Ran terminal command:  grep -nE "ToolSearch only when|configured capability|instructions|active.clear|Duplicate MCP tool name|format_connection_error|MCP discovery failed|MCP_CONNECT_TIMEOUT_SECONDS|await asyncio.shield\(ready\)" main.py mcp_runtime.py mcp_tools.py
 
-Updated todo list
+Searched for regex `mcp_manager|configured_servers\(|server_config.*description|active_mcp_tool_names|MCP connection` (`**/schema manger/{system_context.py,query.py,query_deps.py,main.py,ui.py,chainlit_app.py}`), 41 results
 
-I’ve reset the checklist to the offline work only. First I’m examining the existing bubblewrap/prlimit sandbox and worker tool filtering; that determines whether adding child capabilities can reuse a proven boundary or would require unsafe new authority.
+Searched for regex `descriptor_hash|mcp_info|tool_names|Task support|list_changed|ToolListChanged` (`**/schema manger/{mcp_runtime.py,store.py,permissions.py,test_mcp_runtime.py}`), 27 results
 
-Searched for regex `READ_ONLY_WORKER_TOOLS|WRITE_WORKER_TOOLS|allowed_tool_names|BashTool|MonitorTool` (`**/schema manger/{agent_tasks.py,tools/*.py,tool.py}`), 14 results
+The revised assessment identifies the main problem more accurately: **ToolSearch exists, but the model gets no resident directory of configured MCP servers to tell it when searching would help.** I found several follow-on gaps too. This is a codebase comparison only; I did not independently verify the attachment’s public-doc claims or empirical results.
 
-Searched for regex `build_readonly_sandbox_command|sandbox` (`**/schema manger/test_workflows.py`), 20 results
+**Highest-Priority Gaps**
+
+1. **No model-visible MCP directory.** The system prompt gives a generic ToolSearch hint, but I found no per-request list of configured server names, descriptions, tool names, or status. The connection code also doesn’t pass `InitializeResult.instructions` into the model context. The app’s connector UI is separate from the model’s prompt. See `main.py:161`, `mcp_runtime.py:1282`, and `mcp_tools.py:76`. This is the strongest explanation for why the model may not think to search.
+
+2. **Search lacks exact selection and parameter-aware ranking.** `ToolSearch` tokenizes a keyword query and ranks server/tool names and descriptions. It doesn’t offer `select:<exact-name>` or search parameter names. It connects up to two matching servers and activates up to five matching tools. Each new search clears the prior active set; it reports omitted matches, but not that it replaced the prior activation. See `mcp_runtime.py:1480` and `mcp_runtime.py:1485`.
+
+3. **No just-in-time schema recovery.** Calling a known but inactive MCP tool returns an “not activated by ToolSearch” error; it does not attach that tool’s schema or activate it for retry. See `execute.py:119`.
+
+4. **Authentication errors lack a clear model-facing state and recovery path.** The app already has OAuth via the MCP SDK, loopback callbacks, credential storage, and configured token/header auth; it does not have a separate `McpAuthTool` or explicit `needs-auth` / `insufficient-scope` state flow. Discovery errors are mostly surfaced by exception type. Some HTTP OAuth behavior may be handled by the SDK, so the exact `401`/`WWW-Authenticate`/`resource` support needs a focused offline SDK test before calling it absent. See `mcp_runtime.py:336`, `mcp_runtime.py:1125`, and `mcp_tools.py:46`.
+
+**Other Gaps and Caveats**
+
+- Resources, prompts, resource mentions, and `tools/list_changed` refresh aren’t implemented in the runtime. Its notification handler handles Task status, not tool-list changes.
+- Name collisions after sanitization fail connection rather than being disambiguated.
+- A separate `WaitForMcpServers` tool is not an immediate need: `ToolSearch` awaits connection and initialization, bounded by the 20-second MCP connect timeout. There is no separate “connecting” status for the model.
+- Activations live on the context, so they can persist across turns while that context remains; there’s no explicit compaction test. A new ToolSearch replaces, rather than adds to, the active set.
+- Descriptor hashes are present, and every external MCP call requires approval. So changed descriptors aren’t silently covered by persistent grants; however, there is no distinct “descriptor changed” warning. Foreground results are capped and marked untrusted, though the cap is character-based rather than token-based.
+
+The attachment is right to separate **client-to-server OAuth** from **server-to-third-party URL elicitation**. Those need separate implementations and tests; don’t wire `-32042` into client authentication without first confirming the negotiated protocol’s current semantics. The `0-of-6` tool-discovery result is a useful hypothesis for the directory feature, not enough evidence to adopt the proposed context thresholds or `alwaysLoad` behavior.
+
+**Suggested Order**
+
+Start with a small resident directory containing configured server name, configured purpose, connection/auth status, and tool names, with no secrets and clear treatment of server-provided text as untrusted. Then add exact-name search and parameter-name matching, and decide explicitly whether activation should accumulate or replace. After that, add structured auth-failure handling and just-in-time schema recovery. Resources/prompts and list-change notifications are separate capability work. No changes were made.
+
+
+
+USER :firset of all you ahve analysed atwo researches right find all mssing part tht were missing form archtecture ,dont comprimise , becaus teh attcahemnst i have given you might tell it to strat simope and all now we are doing advanceda dn comeplet eokay you also resercha dn do great plan to davmce our archtecture strt planning , no comprimise or simeple orders , we ondt want liek small impelementaion , we are doing evryhtign inc omplee , thet apsted tettxt are for oly refernce okay all the missing part san daftures and logic we garba nd areserch about atht and apoln the davaed part
+
+
+I’ll turn this into an architecture-planning pass, not another small patch. I’ll treat both pasted texts as leads, inspect the current MCP and agent architecture for end-to-end gaps, and separate verified project facts from design decisions and external protocol claims; I won’t use leaked source or make live provider/MCP calls.
+
+
+
+Read , lines 480 to 570
+
+Searched modelcontextprotocol/specification for ""WWW-Authenticate" "resource_metadata"", no results
 
 Read 
 
-Read , lines 500 to 590
+Searched modelcontextprotocol/specification for ""elicitation" "URL" "authorization"", no results
+
+Searched modelcontextprotocol/specification for ""notifications/tools/list_changed" OR "notifications/resources/list_changed"", no results
+
+The repo’s MCP design note confirms important boundaries: it intentionally uses ToolSearch, does not integrate resources/prompts, records descriptor hashes without a persistent approval manifest, and pins the MCP SDK to 1.x. I’m now treating this as a full architecture track: verify protocol-level auth/elicitation/version claims from official sources, then produce a dependency-ordered plan with contracts, state transitions, safety invariants, and offline acceptance gates.
+
+Created 4 todos
+
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/latest/basic/authorization | python -c 'import sys; from html.parser import HTMLParser
+class P(HTMLParser):
+ def __init__(self): super().__init__(); self.skip=0; self.text=[]
+ def handle_starttag(self,t,a): self.skip += t in ("script","style","nav","footer")
+ def handle_endtag(self,t): self.skip -= t in ("script","style","nav","footer") and self.skip>0
+ def handle_data(self,d):
+  if not self.skip and d.strip(): self.text.append(d.strip())
+p=P(); p.feed(sys.stdin.read()); lines=[x for x in p.text if any(k in x.lower() for k in ("www-authenticate","protected resource","resource parameter","pkce","insufficient_scope","401","403","discovery"))]; print("\n".join(lines[:100]))'
+
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/latest/client/elicitation | python -c 'import sys; from html.parser import HTMLParser
+class P(HTMLParser):
+ def __init__(self): super().__init__(); self.skip=0; self.text=[]
+ def handle_starttag(self,t,a): self.skip += t in ("script","style","nav","footer")
+ def handle_endtag(self,t): self.skip -= t in ("script","style","nav","footer") and self.skip>0
+ def handle_data(self,d):
+  if not self.skip and d.strip(): self.text.append(d.strip())
+p=P(); p.feed(sys.stdin.read()); lines=[x for x in p.text if any(k in x.lower() for k in ("url mode","third-party","authorization","mcpelicitations","elicitation/complete","https","protocol"))]; print("\n".join(lines[:100]))'
+
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/latest/server/tools | python -c 'import sys; from html.parser import HTMLParser
+class P(HTMLParser):
+ def __init__(self): super().__init__(); self.skip=0; self.text=[]
+ def handle_starttag(self,t,a): self.skip += t in ("script","style","nav","footer")
+ def handle_endtag(self,t): self.skip -= t in ("script","style","nav","footer") and self.skip>0
+ def handle_data(self,d):
+  if not self.skip and d.strip(): self.text.append(d.strip())
+p=P(); p.feed(sys.stdin.read()); lines=[x for x in p.text if any(k in x.lower() for k in ("list_changed","notifications/tools/list_changed","execution.taskSupport","task support","tool annotations","schema"))]; print("\n".join(lines[:100]))'
+
+Ran terminal command:  curl -fsSL --max-time 25 https://docs.anthropic.com/en/docs/claude-code/mcp | python -c 'import sys; from html.parser import HTMLParser
+class P(HTMLParser):
+ def __init__(self): super().__init__(); self.skip=0; self.text=[]
+ def handle_starttag(self,t,a): self.skip += t in ("script","style","nav","footer")
+ def handle_endtag(self,t): self.skip -= t in ("script","style","nav","footer") and self.skip>0
+ def handle_data(self,d):
+  if not self.skip and d.strip(): self.text.append(d.strip())
+p=P(); p.feed(sys.stdin.read()); lines=[x for x in p.text if any(k in x.lower() for k in ("tool search","alwaysload","server instructions","oauth","resources","tool names"))]; print("\n".join(lines[:80]))'
+
+Official docs are reachable, and the current Anthropic MCP docs corroborate one key behavior in the new text: with tool search enabled, names and server instructions are surfaced after connection, then schemas are fetched on demand. They also describe preserving last-known-good descriptors on refresh failure—another useful design target. The MCP spec fetches need inspection now; I’ll distinguish protocol requirements from Claude-specific product behavior.
+
+Read , lines 1 to 120
 
 Read 
 
-The existing sandbox is Linux-only, network-isolated, read-only, and fails closed; that’s a useful base, but it cannot yet safely expose Bash to Task workers because worker writes need to flow through declared-file staging. I’m checking TaskSpec and tool-registration plumbing now; I’ll add an explicit opt-in sandboxed Bash capability that uses only the worker’s declared scope, leaving Monitor/MCP parent-only.
+Read , lines 1 to 120
 
-Searched for regex `class TaskSpec|read_files|write_files|non_goals|model_validator` (`**/schema manger/agent_contracts.py`), 10 results
+The official protocol site currently identifies `2026-07-28` as the latest MCP revision, while this repo’s design note says its pinned SDK is 1.x and does not claim support for that stateless protocol. I’m verifying the exact auth, elicitation, tool-list-change, and upgrade requirements before making the architecture plan version-aware.
 
-Read , lines 45 to 90
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization.md | grep -niE "WWW-Authenticate|resource metadata|resource parameter|PKCE|insufficient_scope|step-up|401|403|must not|MUST NOT" | head -90
 
-Read , lines 1070 to 1140
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation.md | grep -niE "URL mode|third.party|third-party|authorization|sensitive data|MUST NOT|HTTPS|origin|OAuth" | head -90
 
-Read , lines 820 to 900
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/server/tools.md | grep -niE "list_changed|notifications/tools|execution.taskSupport|inputSchema|outputSchema|changed|notification" | head -90
 
-Read , lines 1 to 240
+Ran terminal command:  grep -nE '(^mcp|mcp>?)|langchain-mcp' requirements.txt requirements-code-intel.txt ../requirements.txt ../requirements-code-intel.txt
+Tool execution failed with exit code 2
 
-The worker contract has no capability field today, and the Bash tool checks its background-launch branch before its sandbox branch; that means simply adding Bash to worker allowlists would be unsafe. I’ll fix that ordering first, then add an explicit `sandboxed_bash` TaskSpec opt-in whose shell receives only a temporary snapshot of declared files, with no backgrounding, network, credentials, or write-back.
+Read , lines 70 to 114
 
-Read , lines 1 to 175
+The official 2026-07-28 authorization spec confirms the substantial auth requirements: protected-resource metadata discovery from `WWW-Authenticate`, PKCE and `resource` binding, scope selection, and a 403 insufficient-scope step-up path. The current SDK pin is `<2`, constrained by the LangChain adapter, so this is a foundational compatibility decision—not a feature we should paper over with only prompt changes. I’m checking elicitation/version-transition details before fixing the phased plan.
 
-Searched for regex `class BashInput|def _validate_input|def _check_permissions|workflow_sandbox_root` (`**/schema manger/tools/bash.py`), 6 results
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation.md | grep -niE "-32042|URL mode|third.party|third-party|OAuth flow|sensitive data|MUST NOT|HTTPS|origin|elicitation/create|elicitation/complete" | head -100
 
-Read , lines 250 to 375
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/changelog.md | grep -niE "stateless|session|initialization|OAuth|elicitation|tools/list_changed|taskSupport|WWW-Authenticate|resource" | head -120
 
-Read , lines 805 to 925
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization.md | sed -n '90,145p;300,430p'
 
-Read , lines 180 to 245
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/server/tools.md | sed -n '230,260p;285,310p'
 
-Read , lines 50 to 110
+The official changelog reveals a bigger architectural blocker than the earlier plan assumed: the 2026-07-28 revision removes HTTP sessions and initialize handshakes, introduces stateless per-request metadata and subscriptions, and replaces some server-initiated exchanges with multi-round-trip results. The repo explicitly pins MCP SDK 1.x, so compatibility must be a dedicated foundation phase. I’m checking exact elicitation/DCR changes and whether the adapter imposing that pin is actually used.
 
-Generating patch (98 lines) in 
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation.md | grep -niE -- "-32042|URL mode|third.party|third-party|OAuth flow|sensitive data|MUST NOT|HTTPS|origin|elicitation/create|elicitation/complete|Multi Round" | head -100
 
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/changelog.md | sed -n '1,115p'
 
-```
+Ran terminal command:  grep -R -n --exclude-dir=.git --exclude-dir=__pycache__ --exclude='*.lock' 'langchain_mcp_adapters\|langchain-mcp-adapters' . ../requirements.txt ../requirements-code-intel.txt
+Tool execution failed with exit code 2
 
-```
+Ran terminal command:  ../.venv/bin/python -c 'import importlib.metadata as m; print("mcp", m.version("mcp")); print("langchain-mcp-adapters", m.version("langchain-mcp-adapters"))'
 
+Read , lines 1 to 100
 
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_workflows.py
-
-The existing workflow sandbox tests still pass after adding the disposable snapshot profile. Next I’m wiring an explicit TaskSpec opt-in and a worker-context sandbox path; Task Bash will be foreground-only, networkless, limited to at most 100 declared non-credential files/32 MiB, and all writes stay inside the disposable snapshot.
-
-Generating patch (29 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (26 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
-
-The Task worker integration tests still pass, and the opt-in remains off by default. I’m now connecting Bash itself to the new sandbox root and closing the direct-call/background bypass so a worker cannot escape through the managed-process branch.
-
-Generating patch (54 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_bash.py
-Tool execution failed with exit code 1
-
-The Bash test found one leftover reference to the old `workflow_sandboxed` local after I generalized it to `sandbox_root`; the test stops on that local wiring error. I’m locating that reference and will rerun the same Bash test.
-
-Searched for text `workflow_sandboxed` (`**/schema manger/tools/bash.py`), 1 result
-
-Read , lines 635 to 660
-
-Generating patch (6 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_bash.py
-
-The ordinary Bash and workflow tests pass again, including the direct sandbox/background guard. The worker capability now exists only behind `TaskSpec.sandboxed_bash`; I’m adding test coverage for sandbox materialization, credential rejection, and proving shell edits stay in the disposable snapshot rather than the project/staging tree.
-
-Read , lines 1 to 45
-
-Read , lines 145 to 210
-
-Read , lines 250 to 360
-
-Read , lines 1 to 240
-
-The new capability is intentionally narrow: workers may run foreground commands against a disposable, writable copy of declared files, but no project writes are copied back and backgrounding is rejected. I’m adding an actual local bubblewrap test that mutates the snapshot, proves the original file is unchanged, and verifies undeclared host files stay inaccessible.
-
-Read , lines 35 to 105
-
-Generating patch (61 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_workflows.py
-
-The local sandbox integration test passes: it can mutate its snapshot, cannot read `passwd`, and rejects `.env`-style inputs; the project file remains unchanged. I’m adding the contract-level checks next: sandboxed Bash must be opt-in, require declared files, reject credentials, and only appear in the worker’s allowed-tool set when requested.
-
-Searched for regex `worker_tools\[|AgentTasksInput\(|"id": "` (`**/schema manger/test_agent_tasks.py`), 83 results
-
-Searched for regex `sandboxed_bash|READ_ONLY_WORKER_TOOLS|BashTool` (`**/schema manger/test_*.py`), 19 results
-
-Read , lines 240 to 430
-
-Read , lines 430 to 610
-
-Generating patch (6 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (29 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
-Tool execution failed with exit code 1
-
-The Task integration test no longer reached its later assertions because the first worker’s new sandbox setup caused the DAG run to terminate early. I’m checking how that test creates its source files and scopes them; I’ll fix the fixture or sandbox input path based on the actual failure rather than changing the expected Task outcomes.
-
-Searched for regex `first_path|second_path|worker_tools\["first"\]` (`**/schema manger/test_agent_tasks.py`), 12 results
-
-Read , lines 395 to 565
-
-The test’s first and second declared files were path-only fixtures; they never existed on disk, which was acceptable before sandbox materialization but correctly rejected by the new boundary. I’m creating the fixture contents so the worker snapshot has real declared inputs, then I’ll rerun the Task integration test.
-
-Generating patch (12 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
-
-The Task integration test now passes with a real source file in the disposable worker snapshot, and it confirms Bash appears only on the opted-in worker while Monitor stays absent. I’m adding the last contract-level checks for default-off behavior and background rejection, then I’ll run the full offline suite and revise the handoffs to reflect the sandboxed opt-in accurately.
-
-Read , lines 45 to 82
+Read , lines 1 to 130
 
 Read 
 
-Read , lines 1 to 55
+Read , lines 150 to 170
 
-Read , lines 285 to 351
+The official elicitation spec confirms the distinction the new text makes: URL mode is for the MCP server to obtain third-party authorization or sensitive input, and that data must not transit through the client. The current 2026 spec expresses elicitation inside multi-round-trip `InputRequiredResult` flow; I found no `-32042` in that current document, so the plan should be negotiated-version aware rather than hard-code that code. I’m checking the remaining changelog constraints, then I’ll write the full proposed track into the existing plan document.
 
-Generating patch (31 lines) in 
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/changelog.md | sed -n '82,115p'
+
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization.md | sed -n '112,140p;335,420p'
+
+Read , lines 165 to 182
+
+Read , lines 100 to 114
+
+The version audit is now specific: MCP 2026-07-28 removes `initialize`/`Mcp-Session-Id`, adds `server/discover`, per-request `_meta`, `subscriptions/listen`, MRTR, and moves Tasks to an extension; the changelog also deprecates DCR in favor of CIMD while retaining compatibility. The repo’s `langchain-mcp-adapters` appears only in requirements/docs, not runtime imports, so we should first verify whether it can be removed or upgraded rather than letting it freeze the protocol. I’m now drafting a proposed, gated architecture track in the existing plan document.
+
+Starting: *Define target architecture and gaps* (3/4)
+
+The version-specific details are now confirmed: current elicitation uses MRTR, URL-mode auth is explicitly separate from MCP client authentication, and DCR is deprecated but retained for compatibility. The current version also changes list-change delivery to negotiated subscriptions; this means existing `Last-Event-ID` recovery tests remain useful for the legacy adapter but are not the target behavior for the new protocol. I’m checking schema-reference and discovery requirements once more, then I’ll write the plan with dual-version gates.
+
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/changelog.md | sed -n '30,45p'; curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/basic.md | grep -niE 'server/discover|\$ref|reference resolution|inputSchema|CacheableResult|resultType' | head -70
+
+Starting: *Write phased acceptance plan* (4/4)
+
+I have the target architecture and gates. I’m recording it as a **proposed** track, not claiming features are implemented: first remove the SDK/dependency bottleneck and establish a 2025/2026 protocol adapter; then build the resident capability catalog, exact/ranked search and durable activation; then complete auth/MRTR elicitation, resource/prompt APIs and negotiated subscriptions; finally harden descriptor refresh, permissions, context budgets and offline compatibility tests. Live provider/MCP evaluation remains outside scope.
+
+Generating patch (125 lines) in 
 
 
 ```
 
 ```
+The full proposal is now recorded as a proposed track, including a dual-generation protocol adapter, resident catalog/search, versioned descriptor lifecycle, OAuth/MRTR separation, resources/prompts/subscriptions, permission invariants, and offline gates. I’m validating the plan text and checking the final diff; no runtime behavior was changed.
+
+Ran terminal command:  git -C /workspaces/idk diff --check -- memory/plan_mode.md
+
+Ran terminal command:  grep -nE '^## Proposed Architecture Track|^### Research Basis|^### Verified Local Baseline|^### Target Invariants|^### Target Contracts|^### Phased Implementation|^#### Phase [0-6]|^### Explicit Non-Goals|^### Official References' /workspaces/idk/memory/plan_mode.md
+
+Checked , no problems found
+
+The plan passes diagnostics and `git diff --check`. It explicitly distinguishes the required 2026 protocol migration from product-specific UX references, and it keeps live interoperability as a later authorization gate. I’m marking the planning checklist complete and will summarize the architecture decisions and unresolved protocol gates.
+
+Completed: *Write phased acceptance plan* (4/4)
+
+I analyzed both pasted research notes against the repository and current official MCP documentation, then added a full **proposed architecture track** to `plan_mode.md:184`. No runtime features were implemented in this planning pass.
+
+The biggest finding is a protocol-generation mismatch: the project pins MCP SDK 1.x and implements the older initialize/session flow, while the official [2026-07-28 changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog) removes HTTP sessions and initialization, adds `server/discover`, per-request metadata and `subscriptions/listen`, changes elicitation to multi-round-trip results, and moves Tasks to an extension. The plan makes upgrading or explicitly supporting both generations the first gate, rather than trying to layer new UX over the old transport.
+
+The proposal also covers the actual discoverability gap (a compact resident MCP directory), exact and ranked search, activation/eviction and just-in-time schemas, descriptor refresh and collision safety, resources/prompts, and stateful auth recovery. It follows the official [authorization spec](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) for 401 metadata discovery and 403 scope step-up, and the [elicitation spec](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation) for keeping third-party URL elicitation separate from client-to-server OAuth. The current spec does not support hard-coding the pasted `-32042` flow.
+
+The roadmap is phased with explicit offline acceptance gates, keeps MCP unavailable to Task workers, and leaves live-server/model evaluation behind separate authorization. The plan file passed diagnostics and `git diff --check`.
+
+Made changes.
 
 
-Generating patch (20 lines) in 
+Yes. I analyzed both attached research texts against the Schema Manager code and official MCP documentation, then recorded the phased architecture plan in `plan_mode.md:184`.
+
+The plan accounts for what already exists, the missing discovery/auth/resources/refresh pieces, and the major MCP 2026-07-28 protocol shift. I treated claims attributed to leaked source as unverified, did not inspect leaked code, and did not implement runtime changes.
 
 
-```
 
-```
+USER: I checked the plan's research claims against current sources, and they hold up. My main criticism is the order of work. The part that fixes your actual problem, a model that doesn't know its MCP tools, sits behind two large foundation phases it doesn't depend on. I've also found a few gaps. I'm taking the plan's statements about your code from your agent's summary, since I can't see the code.
+
+## Claims that check out
+
+- **Sessions and discovery.** The 2026-07-28 revision removes the initialize handshake and session header, and every request carries its context. Tasks became an extension.
+- **DCR and CIMD.** DCR is deprecated in favour of CIMD but stays for compatibility, eligible for removal no earlier than 2027-07-28.
+- **Issuer handling.** Clients must validate the `iss` parameter before redeeming a code, and credentials are bound to the issuer that minted them. That backs the plan's issuer-keyed credentials.
+- **Version fallback.** The spec's own advice is to probe with the modern request and fall back to initialize if the server isn't modern. That supports the plan's explicit protocol-version handling.
+- **-32042.** It is removed in the new revision, so the plan is right not to hard-code it.
+- **`$ref` handling.** Other clients validate JSON Schema with local `$ref` resolution and treat an unsupported dialect as an error. That matches the plan's "local only, reject external".
+
+The invariants are the right ones. The plan's "retain, don't rebuild" baseline also makes the greenfield criticism from the DeepSeek document moot.
+
+## My main change: reorder by dependency
+
+The directory, status model, exact-name select, `needs_activation` and explicit active set need none of the following:
+
+- the modern protocol adapter;
+- the SQLite catalog;
+- a dependency upgrade.
+
+They can run on today's legacy runtime with an in-memory catalog snapshot, as long as the snapshot contract is already the plan's shape.
+
+I'd order it like this:
+
+1. **Fix the pain.** Directory, status model, exact and keyword select, `needs_activation` with the cached schema, an explicit active set that survives compaction, and non-looping auth-status results. Measure directory tokens in this slice.
+2. **Foundation.** Dependency audit, adapter boundary, legacy fixture, collision-safe names, atomic refresh.
+3. **Durable catalog** with last-known-good snapshots and descriptor hashes.
+4. **Auth hardening.**
+5. **Modern adapter** and its fixture.
+6. **Resources, prompts and subscriptions.**
+7. **Schema, permission and reliability hardening.**
+
+Don't defer the modern adapter indefinitely. A modern-only server answers legacy traffic with 405 and ignores the session header, and your runtime pins the legacy client. Put it before subscriptions, because the two eras handle change notifications differently.
+
+## Gaps and corrections
+
+**1. Retry is two different things.**
+
+- In MRTR, retrying is part of the protocol: the client re-sends the same call with the requested input attached. That isn't a blind replay.
+- A transport failure is different. Last-Event-ID is gone, so a broken stream loses the in-flight request outright. At least one SDK re-issues `tools/call` once on a modern session, as the revision requires. Your Phase 0 gate says broken streams must not replay calls, which is the safer policy.
+
+Write the policy down. Re-issue automatically only for calls you know are read-only, treating server annotations as untrusted hints, and otherwise report an outcome-unknown state to the user.
+
+**2. Cancellation is transport-specific, and it doesn't prove the tool stopped.**
+
+- On stdio, `notifications/cancelled` is sent. On modern Streamable HTTP, closing the response stream is itself the cancellation signal.
+- A cancellation can stop the wait without stopping the tool. Add a cancel-requested, outcome-unknown state. This connects to your handle and cancellation design.
+
+**3. Auth details the plan doesn't state.**
+
+- Name the RFC 9207 `iss` check on the authorization response explicitly, not only issuer matching in metadata.
+- One SDK refuses pre-registered credentials that don't name their authorization server. Your GitHub pre-registered path should bind an issuer.
+- When registering dynamically, clients must send `application_type`, which matters for your loopback callback.
+- "Prefer CIMD" is spec-correct, but it needs a public HTTPS URL for your metadata document. For a local agent the practical order is pre-registered, then CIMD if you publish a document, then DCR.
+
+**4. The directory needs a policy on server text.** Your invariants say server text is untrusted, and the directory is the one place that text would sit in every request. I'd keep the directory to names, status, counts and user-configured purpose, and show server-provided instructions only inside search results, capped and labelled. DeepSeek was right that the plan doesn't specify format or budget. I'd set an initial cap, adjust after measuring, keep the order stable for prompt caching, and put volatile status in a trailing note.
+
+**5. Header annotations are new surface.** Modern requests copy some tool parameters into HTTP headers through `x-mcp-header`, and one client excludes tools with an invalid annotation. Validate and encode those values in the modern adapter.
+
+**6. Cache keys don't need multi-tenancy.** The plan's rule against sharing private cache entries across principals reads as multi-user. For you it's one key that includes the credential identity, not a principal system. The modern spec binds private cache entries to the Authorization header they went out with.
+
+**7. Add a non-goal.** MCP Tasks and background MCP calls stay gated until your handle ownership design is done, as your agent already says. Make that explicit here.
+
+## Testing
+
+The offline gates are right for your rule against live calls. When you do authorize a first live connection, make it a local reference stdio server. That needs no provider call and no credentials, which also meets DeepSeek's fair point about eventually testing against a real server.
+
+If you want, I can write the first slice as a one-page acceptance checklist your agent can implement and test against. nalyse this i wanot sdasy tht too beleiove evyrhtin i pastes but i m soing peronsl ,so i dont have the restrctions that prodtcuin grades ahave and also i can lot of freedom yto use research cocnsus methodlogeis too
 
 
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_bash.py
 
-The opt-in is working at the contract and allowlist level, but I also want the worker prompt to state the sandbox’s limits plainly; otherwise the model may treat “Bash available” as unrestricted. I’m checking the task prompt builder and background-manager launch path before I decide whether any child process handles can safely be offered under this sandbox.
 
-Searched for regex `def _task_prompt|Sandboxed Bash|file scope|non_goals` (`**/schema manger/agent_tasks.py`), 9 results
 
-Searched for regex `MAX_ACTIVE_TASKS|max_active|max_output_bytes|timeout_ms` (`**/schema manger/background_tasks.py`), 34 results
+AGENT :
 
-Read , lines 310 to 455
+I’ll evaluate this critique point by point, not treat it as automatically correct. Several recommendations are strong and should reorder the plan; a few need qualification because protocol-mandated retries can conflict with safe handling of uncertain side effects, and personal scope removes tenancy/SLO overhead but not credential or process security. I’m checking those details before revising the roadmap.
+
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/basic/cancellation.md | grep -niE "cancel|stream|close|disconnect|MUST|SHOULD" | head -90
+
+Ran terminal command:  curl -fsSL --max-time 25 https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http.md | grep -niE "cancel|stream.*close|disconnect|in.flight|re.issue|retry|request" | head -100
+
+Read , lines 640 to 710
+
+Read , lines 300 to 385
 
 Read 
 
-Searched for regex `sandboxed_bash|allow.*sandbox|TaskSpec.*json_schema|TaskSpec` (`**/schema manger/test_agent_tasks.py`), 17 results
-
-Read , lines 755 to 865
-
-Read , lines 440 to 510
-
-The bounded worker sandbox can support real background handles safely if the parent opts in: processes stay inside the same disposable no-network snapshot, with per-child count/runtime/output caps, and are killed at worker exit unless the parent explicitly adopts them during a short grace window. I’m implementing that explicit contract rather than making sandboxed backgrounding an implicit side effect.
-
-Searched for regex `TaskForgetTool|TaskStopTool|TaskListTool` (`**/schema manger/**/*.py`), 13 results
-
-Searched for regex `tools.task_control|TaskControl|TaskList` (`**/schema manger/{main.py,chainlit_app.py,ui.py,tool_orchestration.py,query.py,*.py}`), 15 results
-
-Read , lines 1435 to 1630
-
-Read 
-
-Generating patch (24 lines) in 
-
-
-```
-
-```
-
+My assessment: the ordering criticism is right. Directory, exact search, activation state, and cached-schema recovery can ship against the existing runtime without waiting for a modern adapter or SQLite catalog. I’ll revise the plan to make that the first complete slice, while keeping auth classification as a follow-on and preserving the explicit modern-protocol migration gate. I’ll also narrow privacy to this single-user credential identity and resolve retry/cancellation behavior as a stated policy decision rather than a blanket “never replay.”
 
 Generating patch (25 lines) in 
 
@@ -243,165 +296,6 @@ Generating patch (25 lines) in
 ```
 
 
-Generating patch (29 lines) in 
-
-
-```
-
-```
-The Task contract now has a separate `adopt_handles` opt-in, and the worker prompt distinguishes foreground sandboxed Bash from the adoption-enabled mode. I’m adding the manager-side quotas and disposable workspace lifetime next; adoption will preserve only a specifically authorized child handle for a bounded grace period.
-
-Generating patch (96 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (44 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (42 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (8 lines) in 
-
-
-```
-
-```
-Child background Bash is now a separate, parent-authorized mode: at most six handles, two-minute deadlines, ten MiB output per handle, and each process runs inside the disposable sandbox. I’m implementing the adoption grace and parent approval tool now; unless that explicit action happens within two minutes, the worker’s handles are stopped when its run ends.
-
-Searched for regex `sandbox_workspace|def close_owned_task_managers|async def close\(|def _watch\(|def stop\(` (`**/schema manger/background_tasks.py`), 9 results
-
-Read , lines 1080 to 1215
-
-Read , lines 1600 to 1710
-
-Read , lines 48 to 95
-
-Read , lines 1740 to 1835
-
-Generating patch (99 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (55 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (16 lines) in 
-
-
-```
-
-```
-The manager now preserves only authorized handles, starts a two-minute adoption timer, and still tears down everything else deepest-first. I fixed the teardown path so preserved timers don’t block worker completion; I’m running the focused process suite now before adding the parent-facing adoption command.
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
-
-The existing process lifecycle suite remains green with the new preserve/expiry path. I’m adding the explicit parent-only `TaskAdopt` tool now; it will require approval, accept only a direct descendant’s opt-in handle during the grace period, and only change ownership/notification—not the sandbox or process permissions.
-
-Generating patch (57 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (85 lines) in 
-
-
-```
-
-```
-
-
-Apply Patch
-
-Continue to iterate?
-[object Object]
-
-Made changes.
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
-
-The parent-only adoption command is registered and the existing task controls still pass. I’m adding the end-to-end permission test now: a child creates a sandboxed handle, worker teardown leaves it alive only in the authorized adoption window, the parent approves `TaskAdopt`, then can list and stop it as a descendant.
-
-Generating patch (82 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
-
-Searched for regex `sandboxed_bash|adopt_handles|task_handle_adoption_allowed|build_task_sandbox_command` (`**/schema manger/**/*.py`), 25 results
-
-Read , lines 115 to 137
-
-Read , lines 1 to 225
-
-Generating patch (8 lines) in 
-
-Searched for regex `TaskList\(limit|TaskStop\(task_id|TaskForget\(task_id` (`**/schema manger/main.py`), 3 results
-
-Generating patch (8 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (28 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (18 lines) in 
-
-Generating patch (9 lines) in 
-
-
-```
-
-```
-
-
-Read , lines 70 to 155
-
 Generating patch (51 lines) in 
 
 
@@ -410,11 +304,25 @@ Generating patch (51 lines) in
 ```
 
 
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
+Generating patch (37 lines) in 
 
-Parent adoption and child quotas are now tested end to end: unapproved workers cannot launch handles, the limits are six handles/ten MiB/120 seconds, the parent must approve adoption, and stopping remains scoped to descendants. I’m adding the remaining fail-closed cases for unknown/unadoptable handles and verifying worker background Bash requires both sandboxing and the explicit adoption flag.
 
-Generating patch (20 lines) in 
+```
+
+```
+The roadmap now starts with the user-facing discovery failure on the legacy runtime, then moves through legacy hardening, durable catalog, auth, the modern adapter, resources/subscriptions, and final hardening. It also distinguishes MRTR continuation from transport re-issue and records the duplicate-side-effect ambiguity instead of claiming safe exactly-once retries. I’m checking the revised sequence for contradictions and patch quality now.
+
+Ran terminal command:  git -C /workspaces/idk diff --check -- memory/plan_mode.md
+
+Ran terminal command:  grep -nE '^## Proposed Architecture Track|^#### Phase [0-9]|^### Failure, Retry|^### Explicit Non-Goals|^### Official References' /workspaces/idk/memory/plan_mode.md
+
+Checked , no problems found
+
+Searched for regex `#### Phase [0-9]:|Gate:|2026-07-28|never reissue|must not|MUST NOT|application_type|x-mcp-header|outcome_unknown|alwaysLoad` (`**/memory/plan_mode.md`), 82 results
+
+The revised sequence is sound, but validation caught a duplicate “Phase 2: Resident Directory” section left from the earlier draft. I’m removing that duplicate so the pain-first slice is the single source of truth, and I’ll add two final distinctions: DCR remains a compatibility path through its deprecation window, and a real local stdio reference-server check is optional and separately authorized after offline gates.
+
+Generating patch (24 lines) in 
 
 
 ```
@@ -422,751 +330,265 @@ Generating patch (20 lines) in
 ```
 
 
-Generating patch (16 lines) in 
+Ran terminal command:  git -C /workspaces/idk diff --check -- memory/plan_mode.md
 
+Ran terminal command:  grep -nE '^#### Phase [0-9]:' /workspaces/idk/memory/plan_mode.md
 
-```
+Checked , no problems found
 
-```
+Your critique is mostly right, and I’ve revised the roadmap accordingly in `plan_mode.md:184`. The first phase now fixes model discoverability on the existing runtime; it doesn’t wait for a modern adapter or a durable catalog. The remaining order is legacy hardening, durable catalog, auth, modern protocol adapter, resources/subscriptions, hardening, then offline validation.
 
+I also incorporated the protocol and safety corrections: distinguish MRTR continuation from transport re-issue; model interrupted side effects as outcome-unknown rather than promise exactly-once; make cancellation transport-specific; bind OAuth credentials to issuer/resource identity; include DCR’s compatibility window and `application_type`; keep server instructions out of the resident directory; validate `x-mcp-header`; and make a local stdio reference-server check optional and separately authorized.
 
-Generating patch (60 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
-Tool execution failed with exit code 1
-
-The new adoption-grace test passes, but it changed the timing/order of the final stop assertion: the parent stop is no longer seeing the adopted record in the expected state. I’m checking the exact test order and manager cache path before adjusting either implementation or fixture.
-
-Read , lines 180 to 250
-
-Read , lines 1690 to 1775
-
-Read , lines 1810 to 1865
-
-The failed assertion reveals a real edge: root agents use `agent_id=None`, so checking `adopted_by_agent_id is not None` mistakes a valid root adoption for no adoption. I’m changing the persisted contract to carry an explicit `adopted` boolean, then I’ll rerun the same ownership test.
-
-Generating patch (26 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
-Tool execution failed with exit code 1
-
-The explicit adoption flag fixed the root-ID ambiguity, but the parent-stop assertion still fails. I’m exposing the actual tool result in the test failure so I can tell whether the routing rejected the adopted record or whether its process already ended.
-
-Generating patch (6 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
-Tool execution failed with exit code 1
-
-The result shows the handle timed out naturally before the parent-stop assertion; the test’s ten-second deadline was too short for the expanded offline setup. I’m increasing only that fixture’s runtime so it remains active until the parent explicitly stops it.
-
-Generating patch (9 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
-Tool execution failed with exit code 1
-
-The adopted child now survives long enough, but the original parent test process also had a five-second timeout and expired before its later stop assertion. I’m extending that fixture too; the implementation is behaving correctly by reporting timed-out handles rather than pretending they were cancelled.
-
-Generating patch (14 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
-
-The ownership path now behaves as intended in tests: direct parents can adopt only explicitly authorized child handles, unadopted handles stop with `owner_ended`, and adopted handles stay sandboxed and parent-stoppable. The child caps and depth-one limit are enforced by manager creation; I’m checking the model-facing prompts and cleanup controls next so the exposed tools match these rules.
-
-Generating patch (67 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (18 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (18 lines) in 
-
-Read , lines 220 to 260
-
-Generating patch (14 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
-
-The adopted-handle lifecycle now includes the full parent path: approve adoption, list/stop the descendant, then forget it through the original child manager and delete its output. The focused control test passes. I’m now testing that sandboxed background Bash actually launches through bubblewrap, survives worker teardown only when opted in, and releases its snapshot after stop/completion.
-
-Generating patch (13 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
-
-Generating patch (23 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (13 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (9 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
-Tool execution failed with exit code 1
-
-The snapshot-lifetime change exposed another Task integration failure before the `combine` node; it isn’t yet clear whether a child cleanup exception or a sandboxed fixture result caused it. I’m changing the focused assertion to include the persisted run outcomes so the next run identifies the failing node directly.
-
-Generating patch (14 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
-Tool execution failed with exit code 1
-
-The diagnostic pinpoints a syntax error in the manager module at line 1928, which prevented every worker from starting. I’m correcting that indentation and rerunning `test_agent_tasks.py` immediately.
-
-Read , lines 1910 to 1942
-
-Generating patch (7 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
-
-The Task worker suite is green again. The earlier “no combine” signal was entirely caused by the indentation error; the added detailed assertion can stay as useful failure diagnostics. I’m rerunning background lifecycle and task-control tests together now to verify the adoption timer and manager cleanup after that fix.
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
-
-Generating patch (13 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (15 lines) in 
-
-Read , lines 75 to 98
-
-Read , lines 330 to 352
-
-Read , lines 555 to 575
-
-Searched for regex `worker_tools|if task_id == "first"|TaskAdopt` (`**/schema manger/test_agent_tasks.py`), 7 results
-
-Read , lines 355 to 373
-
-Read , lines 585 to 600
-
-Read , lines 96 to 112
-
-The adopted sandbox lifetime is now asserted at the process-manager level: it remains present after child exit and is removed when the parent stops the handle. I’m adding the complementary case that a non-adopted Task worker’s snapshot is deleted immediately on worker completion.
-
-Generating patch (20 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
-
-Generating patch (6 lines) in 
-
-
-```
-
-```
-The worker/parent adoption tests now pass, including snapshot retention and cleanup. I found one edge before calling this done: multiple background commands from one worker must each own their own snapshot, or the first command to finish could delete files another command is still using. I’m adding per-handle snapshots and cleaning the worker’s base snapshot unconditionally.
-
-Generating patch (52 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (11 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (8 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_bash.py && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
-Tool execution failed with exit code 1
-
-The combined validation stopped in `test_bash.py` because the test still expected the old generic sandbox error text; the tool correctly returns the new explicit “parent adoption required” message. I’m updating that assertion and rerunning the same three tests.
-
-Generating patch (10 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_bash.py && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py
-
-The three focused suites are green. I’m adding one final real-process test for the subtle multi-handle case: each sandboxed background command gets a separate snapshot, so stopping one handle cannot remove the workspace used by another.
-
-Generating patch (66 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_bash.py
-
-The two-handle sandbox test passes: the first command can modify only its own snapshot, the project file stays unchanged, and stopping it cleans only that snapshot while the second handle continues. I’m now examining the installed SDK’s notification and Streamable HTTP recovery hooks so I can finish those protocol gaps offline instead of guessing at library behavior.
-
-Ran terminal command: from mcp import ClientSession; from mcp.client.streamable_http import streamable_http_client; import inspect; print("ClientSession", inspect.signature(ClientSession)); print("ClientSession source", inspect.getsourcefile(ClientSession)); print("streamable_http", inspect.signature(streamable_http_client)); print("streamable source", inspect.getsourcefile(streamable_http_client))
-
-Ran terminal command: from mcp.client.session import ClientSession; import inspect; print(inspect.getsource(ClientSession._received_notification)); print(inspect.getsource(ClientSession.__init__)); print(inspect.getsource(ClientSession.send_notification))
-
-Ran terminal command: from mcp.client import session, streamable_http; import inspect; print("session file",session.__file__); print("http file",streamable_http.__file__); s=inspect.getsource(session); print("message_handler refs",[(i+1,line.strip()) for i,line in enumerate(s.splitlines()) if "message_handler" in line or "TaskStatus" in line]); h=inspect.getsource(streamable_http); print("recovery refs",[(i+1,line.strip()) for i,line in enumerate(h.splitlines()) if any(x in line.lower() for x in ("last-event-id","resum","404","session"))][:80])
-
-The installed SDK already implements SSE resumption with `Last-Event-ID`, reconnects, and handles a session-terminated 404 by returning an error to the in-flight request. It does not appear to transparently reinitialize the MCP session for that request, so I’m reading those exact branches and the task-status notification callback before implementing our own one-retry boundary.
-
-Read 
-
-Read 
-
-Read 
-
-Read 
-
-The SDK’s own Streamable HTTP transport already resumes interrupted SSE streams; our one-shot reconnect/reinitialize path handles a session-bearing 404 without replaying task creation. Its `ClientSession` also exposes a generic server-notification handler, so I can wire task-status notifications to wake the existing bounded poller rather than replacing polling with an untrusted status message.
-
-Ran terminal command: from mcp import types; import inspect; print(inspect.getsource(types.TaskStatusNotificationParams)); print(inspect.getsource(types.TaskStatusNotification)); print(inspect.getsource(types.TaskStatus))
-Tool execution failed with exit code 1
-
-Generating patch (38 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (16 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (34 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (20 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (39 lines) in 
-
-The notification hook is in place at the SDK owner task, and the manager now waits on a notification or falls back to the server’s bounded poll interval. I hit a patch-context mismatch while wiring callbacks into the two MCP launch/recovery sites; I’m splitting that edit into smaller local changes.
-
-Searched for regex `async def _task_request|recover_remote_mcp_tasks\(|start_remote_mcp_task\(` (`**/schema manger/mcp_runtime.py`), 3 results
-
-Generating patch (19 lines) in 
-
-
-```
-
-```
-
-
-Read , lines 965 to 1005
-
-Read , lines 1005 to 1023
-
-Generating patch (12 lines) in 
-
-
-```
-
-```
-
-
-Continue to iterate?
-[object Object]
+One qualification: the first slice can report configured and connection status, but meaningful `needs-auth` status depends on the later OAuth error-classification phase. The plan now says so rather than pretending that state is already available. Diagnostics and `git diff --check` are clean; no runtime code was changed.
 
 Made changes.
-Read , lines 1480 to 1528
 
-Generating patch (12 lines) in 
+USER :conitnue imeplementing best and afterimplemtinnig all then test and fix ripple effcets
 
 
-```
+I’ll proceed with implementation against the revised order, starting with the discoverability slice on the current runtime and keeping live provider/MCP calls disabled. I’ll preserve the unrelated tier config, .env, bytecode, and experiment files; first I’m checking the current MCP-related diffs and prompt/test plumbing so the first edit lands at the right boundary.
 
-```
+The workspace is clean apart from the prior MCP-plan edits and the unrelated experiment folder; the tier YAML remains untouched. The first implementation slice can use existing config and _tools snapshots for the resident directory, exact selection, activation state, and inactive-schema recovery; I’m tracing the query’s per-request context injection now, then I’ll make that focused change and validate it before broadening.
 
+I’m keeping the first implementation slice bounded but real: the per-request directory will be derived from configured servers and already-cached descriptors only, with no server startup; ToolSearch will gain exact selection and parameter-aware search; activation will survive compaction and report evictions; inactive known-tool calls will return the cached schema without invoking the server. One source read remains to place the directory at the existing user-context injection boundary and account for UI resets.
 
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
-Tool execution failed with exit code 1
+Created 8 todos
 
-The MCP suite caught a test-double compatibility issue: an existing fake `ClientSession` constructor didn’t accept the SDK’s new `message_handler` argument. I’m updating that fake to capture the callback and then will test actual TaskStatusNotification delivery through it.
+Searched for regex def configured_servers|class MCPManager|def __init__ (**/schema manger/mcp_runtime.py), 5 results
 
-Searched for regex `fake_client_session|original_client_session|ClientSession =` (`**/schema manger/test_mcp_runtime.py`), 11 results
+Read mcp_runtime.py, lines 570 to 635
 
-Read , lines 270 to 310
+The first edit will touch the runtime catalog/search, the query’s existing user-context injection, and execution’s inactive-tool guard. I’m preserving user approval and keeping the directory config-derived/no-connect; a discovered tool’s server-provided description will stay labeled untrusted. I’ll add focused tests for no-connect directory rendering, exact/parameter search, activation eviction, and needs_activation before moving to the protocol foundation.
 
-Generating patch (10 lines) in 
+The prompt path is confirmed: query_loop rebuilds user_context for every model request, including after compaction, so it is the right place for the no-connect directory. I’m now editing the runtime and query path together, with deterministic server ordering, safe user-configured purpose only, exact select: resolution, parameter-aware keyword ranking, and bounded activation eviction.
 
+Edited
+ mcp_runtime.py+159-29
+The existing MCP suite remains green after the search/activation change. Next I’m wiring the bounded directory into user_context_for_query on every model step, including post-compaction steps, while ensuring rendering only reads config and cached descriptors and never calls connect().
 
-```
+Edited
+ mcp_runtime.py+59-0
+Edited
+ query.py+15-0
+The directory is now injected on every query iteration, and both test_mcp_runtime.py and test_query.py pass. The directory method reads config and cached descriptors only; it doesn’t connect or expose command arguments, headers, or secrets. Next I’m implementing the inactive-tool recovery response so it carries the cached schema and exact selection instruction without calling the server.
 
-```
+Edited
+ execute.py+12-1
+PYTHONDONTWRITEBYTECODE=1 ../.venv/bin/python test_mcp_runtime.py
+Edited
+ test_mcp_runtime.py+8-2
+Structured needs_activation now returns the known tool’s cached schema and exact ToolSearch select: instruction, and the MCP suite verifies the server was not called. I’m adding the remaining first-slice regressions now: directory rendering without connection, parameter-name search, activation persistence/eviction, and query-loop injection across compaction.
 
+The inactive-schema recovery test is green. I’m now extending the tests rather than broadening implementation blindly: the MCP fixture will prove the directory is generated without connecting, exact and parameter search work, and activating a new tool evicts/report the least-recently-used entry; the query fixture will assert the directory is still injected after compaction.
 
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
-Tool execution failed with exit code 1
+Read test_mcp_runtime.py, lines 30 to 65
 
-The main fake factory is fixed; a second fake class inherits `FakeSession` directly and also needs to accept the keyword. I’m widening the base fake constructor so all tests exercise the same notification-handler interface, then rerunning MCP tests.
+The existing fixture has a good regression surface: three MCP tools, a parameterized title field, and a no-network fake server. I’ll use that to prove the directory is offline/config-only, exact selection works, parameter search finds the schema, and the two-tool cap evicts the least-recently-used descriptor with a visible notice. I’ll separately capture model requests across compaction.
 
-Generating patch (9 lines) in 
+Edited
+ test_mcp_runtime.py+34-4
+Edited
+ test_query.py+23-2
+PYTHONDONTWRITEBYTECODE=1 ../.venv/bin/python test_mcp_runtime.py && PYTHONDONTWRITEBYTECODE=1 ../.venv/bin/python test_query.py
+The new LRU test correctly evicted create_issue, which exposed an ordering dependency in the old approval test—the test then tried to call a now-inactive tool. I’ll move the eviction scenario after the approval assertion; the runtime behavior is doing what we intended.
 
+Edited
+ test_mcp_runtime.py+10-8
+The discovery slice is now implemented and its regressions pass: the directory is config-only, the exact selector and parameter ranking work, activations persist through compaction with explicit LRU eviction, and inactive calls return schema without network activity. I’m moving to legacy-runtime hardening next: preserve good descriptors if one tool is malformed and give sanitized-name collisions deterministic identities instead of failing the whole connector.
 
-```
+Starting: Harden legacy refresh and names (6/8)
 
-```
+Searched for regex async def connect|Duplicate MCP tool name|for descriptor in descriptors|self._connections\[server_name\] (**/schema manger/mcp_runtime.py), 4 results
 
+Phase 0 is passing. The repo-wide dependency check confirms langchain-mcp-adapters is declared but has no code imports; I’ll leave its removal for the dependency gate, since removing a package alone doesn’t upgrade MCP safely. For Phase 1, I’m implementing deterministic collision-safe public names and isolating invalid descriptors so one broken advertised tool won’t take down the whole server catalog.
 
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
+Read mcp_runtime.py, lines 1528 to 1590
 
-The MCP runtime suite is green again with the SDK notification handler accepted by every fake session. I’m verifying how the SDK dispatches server notifications; if `TaskStatusNotification` bypasses `message_handler`, I’ll wire the callback at the actual notification hook rather than leave a test-only path.
+Read mcp_runtime.py, lines 1590 to 1610
 
-Ran terminal command: from mcp.shared.session import BaseSession; import inspect; s=inspect.getsource(BaseSession); print("\n".join(f"{i+1}: {line}" for i,line in enumerate(s.splitlines()) if "_received_notification" in line or "_handle_incoming" in line or "notification" in line and "await" in line))
+Edited
+ mcp_runtime.py+57-7
+Edited
+ mcp_runtime.py+49-2
+Legacy MCP tests still pass after the hardening. The new name mapping preserves ordinary mcp__server__tool names, adds stable hashes only when sanitization/collisions require them, and keeps one malformed descriptor from aborting its server connection. I’m adding a fixture that proves those collision and partial-failure guarantees end to end.
 
-Ran terminal command: from mcp import types; print(types.TaskStatus); print(types.TaskStatusNotification.model_fields); print(types.TaskStatusNotificationParams.model_fields); print(types.ServerNotification)
+Edited
+ test_mcp_runtime.py+56-0
+The legacy hardening tests now pass with two server names and two tool names that sanitize to collisions plus a bad schema; all valid tools survive with stable distinct names, and the bad descriptor is skipped. I confirmed the LangChain MCP adapter has no runtime imports, so I’m auditing its dependency pin now; I’ll remove it only if the installed metadata and repository dependency graph confirm it is not required elsewhere.
 
-Generating patch (39 lines) in 
+The metadata check confirms the adapter itself pins MCP <2, but FastMCP 3.4’s server/client extras also require <2. So removing the unused adapter is cleanup, not the protocol-unlock by itself. I’m checking where FastMCP is used before deciding whether it belongs in the runtime requirements or only test/demo requirements.
 
+FastMCP is needed by the repository’s standalone MCP reference servers, so I’ll keep it. The LangChain adapter only appears in requirements/docs and its installed metadata pins MCP <2; I’m doing one source-only search excluding the environment, then I’ll remove just that unused adapter declaration and correct the design note so it no longer attributes the SDK cap to the wrong package.
 
-```
+The source-only audit confirms no adapter imports. I’ll remove the unused langchain-mcp-adapters requirement, update the plan to record that finding, and correct the MCP design note: the current <2 constraint remains because the app pins it directly and FastMCP 3.4’s server extras also require MCP 1.x. So this removes one unnecessary constraint but does not claim the modern upgrade is unblocked.
 
-```
+Read MCP_AND_CODE_INTELLIGENCE.md, lines 70 to 78
 
+The combined patch missed because the design note’s exact wording differs from the earlier excerpt; no files were changed by that attempt. I’ve got the precise line now and will apply the dependency, plan, and design-note edits in smaller patches.
 
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
-Tool execution failed with exit code 1
+Edited
+ requirements.txt
+Edited
+ plan_mode.md+2-2
+Edited
+ MCP_AND_CODE_INTELLIGENCE.md+2-2
+The unused adapter dependency is removed, and the docs now correctly state that FastMCP server extras plus the direct MCP pin still constrain the runtime to 1.x. Collision handling and per-descriptor isolation are implemented and covered. I’m running the MCP/import/query-focused checks now, then I’ll move to auth hardening and the modern adapter phases.
 
-The notification reached the right code path, but the capability-test session wasn’t stored in the shared fake-session list, so the test couldn’t invoke its captured handler. I’m registering that specific fake instance in the fixture and rerunning the MCP suite.
+The focused MCP runtime, query/compaction, and import suites all pass. The first discovery slice and legacy name hardening are now verified. I’m checking the SDK’s actual OAuth challenge/refresh behavior next so we can implement only the missing auth state handling and avoid duplicating what the MCP library already does.
 
-Generating patch (10 lines) in 
+Read content.txt, lines 1 to 200
 
+Copilot
 
-```
+Important correction from inspecting the installed SDK source: MCP 1.30’s OAuth provider already parses WWW-Authenticate/Protected Resource Metadata, handles insufficient_scope, binds stored registration to issuer, and applies PKCE/resource parameters. That means Phase 3 should integrate and test the SDK’s behavior, not reimplement OAuth. The remaining app gap is how those auth transitions/errors are represented to the user/model and how pre-registered credentials are bound. I’m reading the relevant SDK branches now.
 
-```
+Read oauth2.py, lines 500 to 683
 
+The adapter audit is complete: the unused dependency is removed, but FastMCP still constrains the SDK, so the modern protocol remains a coordinated dependency/runtime phase. For the next legacy foundation step, I’m adding owner-task tools/list refresh with atomic snapshot replacement: refresh failures preserve old tools, malformed descriptors are isolated, and changed descriptor hashes invalidate prior activations.
 
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
-Tool execution failed with exit code 1
+Read mcp_runtime.py, lines 1465 to 1530
 
-Generating patch (7 lines) in 
+The refresh boundary is the MCP owner task, so I’ll preserve that ownership: add a queued tools/list operation, build and validate a replacement descriptor set off to the side, then swap registry entries synchronously only after a successful complete listing. If listing fails, the current registered tools remain untouched.
 
+Edited
+ mcp_runtime.py+7-2
+Edited
+ mcp_runtime.py+113-51
+The MCP suite passes with the new atomic snapshot builder and owner-task list operation. Refresh failure currently leaves the old registry untouched by construction; I’m adding the call sites and tests that exercise success, changed descriptors, and failed refresh preserving the last good revision.
 
-```
+Edited
+ mcp_runtime.py+21-1
+Edited
+ query.py+6-1
+Edited
+ execute.py+12-3
+Refresh now runs through the connection owner, replaces descriptors only after a complete tools/list, and keeps previous tools on listing failure. Active MCP tools are also pinned to descriptor hashes; a changed schema disappears from the callable set until reactivated. I’m running the MCP/query/execute suites now before adding refresh-specific failure tests.
 
-```
+All three suites pass with refresh wiring, but we still need the key failure-mode regression: refresh a descriptor, confirm its hash invalidates the old activation, then make the next refresh fail and prove the last-known-good descriptor remains registered. I’m adding that test to the MCP runtime fixture.
 
+Edited
+ test_mcp_runtime.py+48-0
+PYTHONDONTWRITEBYTECODE=1 ../.venv/bin/python test_mcp_runtime.py
+The refresh test passes and confirms stale activations are blocked while a failed refresh preserves the new last-known-good schema. It changed LRU order, so the eviction assertion still expected the wrong tool; I’ll align the test with the actual recent-use order, then rerun the MCP suite.
 
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
+Edited
+ test_mcp_runtime.py+4-4
+The descriptor-lifecycle suite is now green, including the LRU behavior after schema changes. The implementation so far covers the first two plan phases’ useful parts: directory/search/activation plus legacy name/descriptor hardening and atomic refresh. Next I’m addressing OAuth’s application-facing gap: distinguish auth-required/insufficient-scope from connectivity errors without exposing raw challenge data or letting the model spin/replay.
 
-Searched for regex `MCP_CALL_TIMEOUT_SECONDS|TaskStatusNotification|_task_request` (`**/schema manger/test_mcp_runtime.py`), 10 results
+The SDK handles the core OAuth protocol, including the challenge and scope-step-up flow. The application still lets exception strings reach the model through the generic execution error path, so I’m checking exactly what the SDK can raise and will add a bounded, typed MCP error result rather than duplicating OAuth.
+
+The SDK’s OAuth flow performs the protocol challenge and one auth-driven request retry itself; the app’s current gap is that failures can fall through to generic exception text, while the directory labels failed connections only generically. I’m adding a bounded error classifier for auth-required, insufficient-scope, auth-failed, unreachable/timeout, and user-action-required states, and routing tool/discovery failures through it without exposing headers, URLs, codes, or raw server text.
 
-Read , lines 180 to 255
-
-Read , lines 190 to 230
-
-Read , lines 315 to 430
-
-The SDK dispatch path does deliver task-status notifications through `message_handler`; the MCP test now confirms a matching active task wakes the connection’s notification waiter. I’m adding the last manager-level check that such a notification accelerates polling, while an absent notification still falls back to the advertised interval.
-
-Generating patch (57 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py
-
-Generating patch (27 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_mcp_runtime.py
-
-The offline MCP protocol cases now pass: a session-style HTTP 404 causes one reconnect/reinitialize for status polling, task creation is never replayed after ambiguity, and status notifications wake bounded polling. The SDK handles SSE `Last-Event-ID` resumption; our remaining check is against its adapter with a local fake transport, not a live server. I’m now reconciling the docs and adding the missing explicit adoption instructions/capabilities before the final ripple pass.
-
-Checked , , , , , , , , , , , , no problems found
-
-Searched for regex `import main|from main|register\(TaskList|TaskAdopt` (`**/schema manger/{chainlit_app.py,ui.py,main.py,*.py}`), 18 results
-
-Searched for regex `MCP calls remain foreground|no Tasks client methods|child-owned process control|MCP Tasks backgrounding|TaskAdopt` (`**/memory/{plan_mode.md,schema-manager-overview.md,copy.txt}`), 5 results
-
-Read , lines 1 to 30
-
-Read , lines 165 to 180
-
-Read , lines 1 to 28
-
-Read , lines 420 to 435
-
-The implementation now covers the offline ownership gaps: Task workers can opt into sandboxed Bash, background only with explicit adoption permission, and the parent must approve `TaskAdopt`; handles otherwise stop at worker exit or after the 120-second window. Child limits are enforced at manager creation. I’m adding the last command-level assertion that the real Bash wrapper reads/writes only its per-handle snapshot, then I’ll refresh the handoffs and run all offline tests.
-
-Read , lines 325 to 385
-
-Read , lines 385 to 419
-
-Generating patch (10 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (22 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (12 lines) in 
-
-
-```
-
-```
-
-
-Read , lines 1205 to 1320
-
-Read , lines 1320 to 1375
-
-The roadmap status is being corrected now. One usability gap remains in adoption: the parent can list descendant handles, but the worker’s Task result should also surface the pending handle IDs directly. I’m wiring those IDs into runtime diagnostics so the parent model can decide whether to call `TaskAdopt` during the grace period.
-
-Searched for regex `def _outcome_payload|diagnostics|TaskResultEnvelope` (`**/schema manger/agent_tasks.py`), 25 results
-
-Read , lines 1480 to 1555
-
-Read , lines 1360 to 1440
-
-Read , lines 240 to 286
-
-Read , lines 2000 to 2050
-
-The parent adoption command works, but successful Task outcomes currently omit `TaskResultEnvelope.diagnostics`, so the parent may not see the pending handle IDs. I’m adding a runtime-generated, bounded adoption notice to the Task result and serializing it for successful nodes.
-
-Generating patch (39 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (7 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (11 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
-
-Successful Task results now include the pending handle IDs in runtime diagnostics, and the parent manager registry is guaranteed to share child-manager references for adoption. I’m adding an end-to-end Task test that actually launches sandboxed background Bash, checks the ID is surfaced to the parent, and cleans it up afterward.
-
-Generating patch (43 lines) in 
-
-Read , lines 100 to 115
-
-Read , lines 360 to 400
-
-Read , lines 545 to 565
-
-Read , lines 585 to 610
-
-Read , lines 570 to 590
-
-The Task result path can surface adoption IDs through diagnostics, and the parent registry is now shared before child creation. My first test patch had stale surrounding context, so I’ve narrowed the exact insertion points and am adding the real sandboxed-handle case in two small edits.
-
-Generating patch (26 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (20 lines) in 
-
-
-```
-
-```
-
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
-
-The Task integration now proves the full handoff: a worker starts sandboxed background Bash, its result reports the handle ID, the parent can find it, and the test stops it cleanly. I’m checking the runtime’s HTTP client construction next to determine whether a fully local ASGI test can exercise SDK stream resume/404 reinitialization without any external connection.
-
-Searched for regex `StreamableHTTP|resume|last_event|AsyncClient\(|_open_remote_transport` (`**/schema manger/test_mcp_runtime.py`), 2 results
-
-Read , lines 1070 to 1135
-
-Read , lines 285 to 315
-
-Read , lines 195 to 245
-
-Read , lines 1135 to 1215
-
-The installed SDK’s receive loop supports generic server notifications, and the task-status waiter is covered by fake tests. The only protocol item still needing an offline integration test is Streamable HTTP resume behavior; I’m updating current handoffs to reflect the new sandboxed Bash, adoption window, quotas, and notification handling, while leaving live-server/platform verification explicitly unclaimed.
-
-Generating patch (21 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (12 lines) in 
-
-
-```
-
-```
-The parent now receives pending handle IDs, and each handle’s sandbox is isolated per process. I’m adding an explicit `awaiting_adoption` lifecycle state so a live child process is never displayed as simply completed while waiting for the parent’s decision; I’ll propagate it through persistence, listing, timeout, and stop paths.
-
-Searched for regex `"queued", "running"|"cancel_requested", "cancelling"|"cancel_failed"` (`**/schema manger/background_tasks.py`), 29 results
-
-Searched for regex `"queued", "running"|"cancel_requested", "cancelling"|"cancel_failed"` (`**/schema manger/store.py`), 4 results
-
-Searched for regex `"queued", "running"|"cancel_requested", "cancelling"|"cancel_failed"` (`**/schema manger/tools/task_control.py`), 2 results
-
-Generating patch (42 lines) in 
-
-
-```
-
-```
-
-
-Read , lines 615 to 642
-
-Read , lines 765 to 795
-
-Read , lines 1340 to 1390
-
-Read , lines 400 to 430
-
-Generating patch (36 lines) in 
-
-Generating patch (10 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (10 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (10 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (18 lines) in 
-
-Generating patch (10 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (9 lines) in 
-
-
-```
-
-```
-
-
-Searched for text `"queued", "running", "cancel_requested"` (`**/schema manger/background_tasks.py`), 4 results
-
-Generating patch (15 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (15 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (8 lines) in 
-
-
-```
-
-```
-
-
-Generating patch (10 lines) in 
-
-
-```
-
-```
-`awaiting_adoption` is now an explicit active state across manager quotas, Store persistence, TaskList, TaskStop, and forget protection. That prevents a live process awaiting its parent from appearing completed or being pruned; I’m running the focused ownership/control tests before revising the docs again.
-
-Ran terminal command:  cd '/workspaces/idk/schema manger' && PYTHONDONTWRITEBYTECODE=1 python test_background_tasks.py && PYTHONDONTWRITEBYTECODE=1 python test_task_control.py && PYTHONDONTWRITEBYTECODE=1 python test_agent_tasks.py
-
-The new adoption state passes process, task-control, and worker integration tests. I’m building the last protocol test entirely in-process: a local fake MCP Streamable HTTP server with a restart/404 sequence, so we can exercise the installed transport’s SSE recovery without contacting a configured server.
-
-Ran terminal command: import mcp.server.streamable_http as h; import inspect; print(h.__file__); print([name for name in dir(h) if "Session" in name or "Manager" in name]); print(inspect.signature(h.StreamableHTTPSessionManager)); import mcp.server.lowlevel as l; print([name for name in dir(l) if "Server" in name]); print(inspect.signature(l.Server))
-Tool execution failed with exit code 1
-
-Ran terminal command: import mcp.server.streamable_http as h; import mcp.server.lowlevel as l; import inspect; print([name for name in dir(h) if not name.startswith("_")]); print([name for name in dir(l) if not name.startswith("_")]); print(inspect.signature(l.Server))
-
-Ran terminal command: from mcp.server.fastmcp import FastMCP; import inspect; print(inspect.signature(FastMCP)); print([name for name in dir(FastMCP) if "http" in name.lower() or "app" in name.lower() or "run" in name.lower()]); print(inspect.signature(FastMCP.streamable_http_app)); from mcp.server.streamable_http import StreamableHTTPServerTransport; print(inspect.signature(StreamableHTTPServerTransport))
-
-Ran terminal command: from mcp import types; import inspect; print("version", getattr(types,"LATEST_PROTOCOL_VERSION",None)); print(inspect.getsource(types.InitializeResult)); print(inspect.getsource(types.GetTaskResult)); print(inspect.getsource(types.ServerCapabilities))
-
-The current offline gates are now green, and the sandbox/adoption work is in the handoffs. I confirmed the SDK’s exact wire shapes and am adding the final in-process ASGI protocol test: first session returns a task-status 404, the client reconnects/reinitializes once, then successfully polls the same task ID on the new session.
-
-Read , lines 1 to 82
-
-Read , lines 82 to 112
-
-Made changes.
+Edited
+ mcp_runtime.py+39-0
+Edited
+ mcp_tools.py+5-1
+Edited
+ mcp_runtime.py+18-4
+The auth error mapping passes the existing MCP suite. It now distinguishes needs_auth, insufficient_scope, auth_failed, unreachable, and separate user-action-required results, with no raw WWW-Authenticate, URL, token, or server error body sent to the model. I’m adding direct classification/redaction tests and then reconciling the written auth phase with the SDK capabilities already present.
+
+Edited
+ test_mcp_runtime.py+26-0
+The new auth classification/redaction tests pass. One precise remaining OAuth issue to resolve is the pre-registered client path: the SDK enforces issuer-bound credentials, but our connector configuration may seed client info without an issuer. I’m checking the SDK’s exact matching rule and our config validation before deciding the minimal safe bridge.
+
+Read utils.py, lines 285 to 340
+
+The SDK issuer matcher treats a pre-registered client record with no issuer as unbound and reusable. That is weaker than the current spec’s credential-binding rule, so I’m going to require an explicit authorization-server issuer for pre-registered client IDs, include it in the keyring identity, and expose it in connector configuration. Dynamic registration/CIMD can continue using the SDK’s discovered issuer binding.
+
+The SDK enforces issuer binding for discovered registrations, but a pre-registered client_id is currently seeded without an issuer and the SDK deliberately treats that record as unbound. I’m fixing this at the configuration boundary: require a validated issuer for pre-registered clients, bind it into the keyring account and client-info record, and expose it in both connector UIs. This is a fail-closed change, so existing pre-registered connectors will need the issuer filled in.
+
+The SDK’s OAuthClientInformationFull has an issuer field, and its matcher permits issuer-less pre-registered records—so the app can and should enforce stronger binding itself. I’ll add an explicit issuer field to the pre-registered client configuration in both UIs, include it in keyring identity and stored client info, and keep CIMD/DCR discovery behavior delegated to the SDK.
+
+Edited
+ mcp_runtime.py+30-0
+PYTHONDONTWRITEBYTECODE=1 ../.venv/bin/python test_mcp_runtime.py
+The runtime correctly rejected the old pre-registered test fixture because it had no issuer. I’ll update that fixture to include the authorization-server issuer and assert it is stored with the client info and in the credential identity, then rerun the MCP suite.
+
+Edited
+ test_mcp_runtime.py+3-0
+Issuer binding now passes the MCP suite: the issuer is included in the keyring account and the stored client-info record. I’m adding the matching field to both Textual and Chainlit connector forms so users can configure pre-registered clients without manually editing JSON.
+
+Edited
+ ui.py+11-2
+Edited
+ chainlit_app.py+14-0
+PYTHONDONTWRITEBYTECODE=1 ../.venv/bin/python test_mcp_runtime.py && PYTHONDONTWRITEBYTECODE=1 ../.venv/bin/python test_ui.py && PYTHONDONTWRITEBYTECODE=1 ../.venv/bin/python test_imports.py
+MCP runtime passes, but the Textual smoke test exposed an adjacent startup failure before reaching connector-form assertions: main.py evaluates an Any annotation that isn’t imported. This is a real UI blocker in the current branch; I’m checking the import block and will fix it narrowly, then rerun the same UI test.
+
+Edited
+ main.py+1-0
+The Textual startup issue is fixed and its test passes. The pre-registered issuer is now required in runtime config and both forms, and is included in credential identity/client info; I’ll add explicit validation tests for missing/invalid issuers and confirm the forms generate the bound config before moving on.
+
+The issuer field now flows through both connector forms, and the MCP runtime test confirms it is persisted with the credential binding. I found one remaining quality gap before considering this slice done: the form helpers currently check issuer presence but should share the runtime’s strict HTTPS/no-credentials validation so users get errors before “Save and connect.” I’m wiring one shared validator and adding form tests.
+
+Edited
+ mcp_runtime.py
+Edited
+ ui.py+2-1
+Edited
+ chainlit_app.py+2-1
+Edited
+ test_ui.py+18-0
+Issuer binding is now end-to-end in runtime config and both UIs, with HTTPS validation and keyring separation; the UI, import, and MCP suites pass. At this point the implemented slices are discovery, LRU activation, inactive-schema recovery, atomic legacy refresh, collision/descriptor isolation, safe auth status, and issuer binding. I’m continuing to the next independent capability slice—resources and prompts on the existing legacy adapter—while keeping modern stateless transport as a separate protocol migration rather than pretending the 1.x SDK supports it.
+
+The issuer tests are green. I’m now implementing the legacy resource/prompt surface with the same host-owned connection queue: bounded pagination, URI reads routed only through the selected MCP server, prompt contents returned as untrusted data, and explicit per-call user approval. The directory will show whether connected servers advertise resources/prompts, while server instructions remain confined to a labeled ToolSearch result.
+
+Edited
+ mcp_runtime.py+35-2
+While wiring resource capability state, I found a duplicate model_directory definition left by an earlier incremental edit; Python was silently using the later version, so tests hadn’t exposed it. I’m removing the dead duplicate and extending the single method to show resource/prompt availability only after a server is connected.
+
+Read mcp_runtime.py, lines 700 to 820
+
+Edited
+ mcp_runtime.py+0-59
+Edited
+ mcp_runtime.py+11-1
+Read mcp_runtime.py, lines 1710 to 1830
+
+Read mcp_runtime.py, lines 1830 to 1985
+
+Read mcp_runtime.py, lines 1985 to 2025
+
+Edited
+ mcp_runtime.py
+Edited
+ mcp_runtime.py+174-0
+The runtime now supports paginated resource/prompt listing, resource reads, and prompt retrieval through the same owner task; content is bounded, binary payloads are omitted from text context, and all returned data is marked untrusted. I found and removed the shadowed directory implementation, so the single resident directory now also reports negotiated resource/prompt capability. Next I’m exposing these operations as approved host tools and adding scripted server coverage.
+
+Edited
+ mcp_tools.py+170-1
+Edited
+ main.py+11-1
+The new resource/prompt tools register and import cleanly, and existing MCP/query tests still pass. I’m adding an offline owner-task fixture now so those operations are exercised through the real MCP manager queue—not just through mocked manager methods—including pagination, resource text, prompt arguments, and the untrusted-result boundary.
+
+Edited
+ test_mcp_runtime.py+104-0
+PYTHONDONTWRITEBYTECODE=1 ../.venv/bin/python test_mcp_runtime.py
+The resource/prompt integration itself passed, but those newly registered host tools leaked into a later test’s global registry and changed its expected tool list. I’ll unregister the four fixture tools during cleanup so the tests remain isolated, then rerun the MCP suite.
+
+Edited
+ test_mcp_runtime.py+6-1
+The MCP suite is green with resource and prompt tools included. One usability ripple remains: ToolSearch should explain when a matched server has resources/prompts but no tools, and should surface server instructions only inside the search result as labeled untrusted content. I’m adding those two messages and a test.
+
+Edited
+ mcp_runtime.py+34-0
+Edited
+ mcp_runtime.py+10-2
+Edited
+ test_mcp_runtime.py+9-1
+Resource-only discovery now gives the model the right next action; capability status stays in the resident directory, while server instructions appear only in the approved search result as untrusted text. The MCP suite passes. I’m expanding coverage from manager methods to all four user-facing resource/prompt tools, including approval and output labeling.
+
+Edited
+ test_mcp_runtime.py+26-0
+All four resource/prompt tools now pass through the existing permission pipeline, use the transport owner, paginate within bounds, and label content untrusted. The next legacy reliability piece is tool-list change handling: refresh on supported notifications, preserve the last-good snapshot on failure, and invalidate activations by descriptor hash. I’m verifying the installed notification model names before wiring that event path.
+
+Edited
+ mcp_runtime.py+33-0
+Edited
+ mcp_runtime.py+10-0
+Edited
+ mcp_runtime.py+5-0
+Read test_mcp_runtime.py, lines 850 to 940
 
 

@@ -9,17 +9,22 @@ from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from urllib.parse import urlencode, urlsplit
+from unittest.mock import patch
 
 import httpx
 import mcp_runtime
+from mcp.client import streamable_http as sdk_streamable_http
 from mcp.client.auth.exceptions import OAuthRegistrationError
 from execute import execute_tool
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from query import _tools_for_context
-from registry import clear, find, register
+from registry import clear, find, register, unregister
 from state import AppState, FileStateCache, ToolPermissionContext
 from store import Store
 from tool import ToolUseContext
+
+
+_REAL_CLIENT_SESSION = mcp_runtime.ClientSession
 
 
 class FakeSession:
@@ -51,7 +56,10 @@ class FakeSession:
             SimpleNamespace(
                 name="search_issues",
                 description="Search issues in the project tracker.",
-                inputSchema={"type": "object", "properties": {}},
+                inputSchema={
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "description": "search query text"}},
+                },
             ),
             SimpleNamespace(
                 name="list_projects",
@@ -75,6 +83,138 @@ class FailingInitSession(FakeSession):
             asyncio.CancelledError("transport cancelled after OAuth failure"),
             OAuthRegistrationError("Registration failed: 404 404 page not found"),
         ])
+
+
+class LocalTaskHTTPProtocol:
+    def __init__(self) -> None:
+        self.sessions = []
+        self.task_status_sessions = []
+        self.resumption_ids = []
+        self.pending_task_request_id = None
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            raise AssertionError(f"Unexpected ASGI scope: {scope['type']}")
+        headers = {
+            key.decode("latin1").lower(): value.decode("latin1")
+            for key, value in scope["headers"]
+        }
+
+        async def respond(status, body=b"", extra_headers=()):
+            response_headers = list(extra_headers)
+            if body and not any(key.lower() == b"content-type" for key, _ in response_headers):
+                response_headers.append((b"content-type", b"application/json"))
+            await send({
+                "type": "http.response.start",
+                "status": status,
+                "headers": response_headers,
+            })
+            await send({"type": "http.response.body", "body": body})
+
+        if scope["method"] == "GET":
+            event_id = headers.get("last-event-id")
+            if event_id is None:
+                await respond(405, extra_headers=((b"allow", b"POST, DELETE"),))
+                return
+            self.resumption_ids.append(event_id)
+            response = {
+                "jsonrpc": "2.0",
+                "id": self.pending_task_request_id,
+                "result": {
+                    "taskId": "offline-task-1",
+                    "status": "working",
+                    "createdAt": "2026-11-28T00:00:00Z",
+                    "lastUpdatedAt": "2026-11-28T00:00:00Z",
+                    "ttl": None,
+                    "pollInterval": 1000,
+                },
+            }
+            body = (
+                f"id: {event_id}\nevent: message\ndata: "
+                f"{json.dumps(response, separators=(',', ':'))}\n\n"
+            ).encode("utf-8")
+            await respond(200, body, ((b"content-type", b"text/event-stream"),))
+            return
+
+        if scope["method"] == "DELETE":
+            await respond(200)
+            return
+
+        if scope["method"] != "POST":
+            await respond(405)
+            return
+
+        request_body = bytearray()
+        while True:
+            message = await receive()
+            request_body.extend(message.get("body", b""))
+            if not message.get("more_body", False):
+                break
+        request = json.loads(request_body or b"{}")
+        method = request.get("method")
+        session_id = headers.get("mcp-session-id")
+
+        if method == "initialize":
+            session_id = f"offline-session-{len(self.sessions) + 1}"
+            self.sessions.append(session_id)
+            result = {
+                "protocolVersion": request.get("params", {}).get("protocolVersion", "2025-11-25"),
+                "capabilities": {
+                    "tools": {},
+                    "tasks": {"requests": {"tools": {"call": {}}}},
+                },
+                "serverInfo": {"name": "offline-task-fixture", "version": "1.0"},
+            }
+            body = json.dumps({
+                "jsonrpc": "2.0", "id": request["id"], "result": result,
+            }).encode("utf-8")
+            await respond(200, body, (
+                (b"mcp-session-id", session_id.encode("ascii")),
+                (b"mcp-protocol-version", result["protocolVersion"].encode("ascii")),
+            ))
+            return
+
+        if method == "notifications/initialized":
+            await respond(202)
+            return
+
+        if method == "tools/list":
+            body = json.dumps({
+                "jsonrpc": "2.0", "id": request["id"], "result": {"tools": []},
+            }).encode("utf-8")
+            await respond(200, body)
+            return
+
+        if method == "tasks/get":
+            self.task_status_sessions.append(session_id)
+            if session_id == "offline-session-1":
+                await respond(404)
+                return
+            self.pending_task_request_id = request["id"]
+            body = b"id: offline-task-event-1\nevent: message\ndata:\n\n"
+            await respond(200, body, ((b"content-type", b"text/event-stream"),))
+            return
+
+        if method == "tasks/cancel":
+            result = {
+                "taskId": "offline-task-1",
+                "status": "cancelled",
+                "createdAt": "2026-11-28T00:00:00Z",
+                "lastUpdatedAt": "2026-11-28T00:00:00Z",
+                "ttl": None,
+                "pollInterval": 1000,
+            }
+            body = json.dumps({
+                "jsonrpc": "2.0", "id": request["id"], "result": result,
+            }).encode("utf-8")
+            await respond(200, body)
+            return
+
+        await respond(400, json.dumps({
+            "jsonrpc": "2.0",
+            "id": request.get("id"),
+            "error": {"code": -32601, "message": f"Unknown method: {method}"},
+        }).encode("utf-8"))
 
 
 def make_context(root: str) -> ToolUseContext:
@@ -104,6 +244,32 @@ async def main() -> None:
     assert "Could not reach the MCP endpoint" in mcp_runtime.format_connection_error(
         httpx.ConnectError("connection failed"),
     )
+    for status_code, expected_state in ((401, "needs_auth"), (403, "insufficient_scope")):
+        request = httpx.Request("POST", "https://mcp.example.test/mcp")
+        response = httpx.Response(
+            status_code,
+            request=request,
+            headers={
+                "WWW-Authenticate": (
+                    'Bearer resource_metadata="https://auth.example.test/prm", '
+                    'scope="secret-scope"'
+                ),
+            },
+        )
+        classification = mcp_runtime.safe_mcp_error(httpx.HTTPStatusError(
+            "sensitive provider body",
+            request=request,
+            response=response,
+        ))
+        assert classification["status"] == expected_state
+        assert "secret-scope" not in classification["message"]
+        assert "auth.example.test" not in classification["message"]
+    oauth_failure = mcp_runtime.safe_mcp_error(
+        OAuthRegistrationError("registration response contains a secret token"),
+    )
+    assert oauth_failure["status"] == "auth_failed"
+    assert "secret token" not in oauth_failure["message"]
+    print("✅ MCP auth failures are classified without exposing challenges or provider text")
     for invalid_headers in (
         {"oauth": False, "http_headers": {"bad header": "value"}},
         {"oauth": False, "http_headers": {"Host": "mcp.example.test"}},
@@ -321,6 +487,62 @@ async def main() -> None:
                     },
                 }, target)
 
+            partial_config_path = os.path.join(root, "partial-descriptors-mcp.json")
+            with open(partial_config_path, "w", encoding="utf-8") as target:
+                json.dump({
+                    "servers": {
+                        "collision.server": {"command": "first-server", "args": []},
+                        "collision_server": {"command": "second-server", "args": []},
+                    },
+                }, target)
+
+            class PartialDescriptorSession(FakeSession):
+                def __init__(self, read_stream, write_stream, **kwargs):
+                    super().__init__(read_stream, write_stream, **kwargs)
+                    fake_sessions.append(self)
+
+                async def list_tools(self):
+                    return SimpleNamespace(tools=[
+                        SimpleNamespace(
+                            name="read.file",
+                            description="Read file data.",
+                            inputSchema={"type": "object", "properties": {}},
+                        ),
+                        SimpleNamespace(
+                            name="read_file",
+                            description="Read a file.",
+                            inputSchema={"type": "object", "properties": {}},
+                        ),
+                        SimpleNamespace(
+                            name="valid_tool",
+                            description="Valid descriptor remains available.",
+                            inputSchema={"type": "object", "properties": {}},
+                        ),
+                        SimpleNamespace(
+                            name="invalid_tool",
+                            description="Bad schema must not take down the connector.",
+                            inputSchema={"type": "array", "items": {"type": "string"}},
+                        ),
+                    ])
+
+            previous_client_session = mcp_runtime.ClientSession
+            mcp_runtime.ClientSession = PartialDescriptorSession
+            partial_manager = mcp_runtime.MCPManager(partial_config_path)
+            try:
+                await partial_manager.connect()
+                assert partial_manager.connected
+                assert len(partial_manager._connections) == 2
+                assert len(partial_manager._tools) == 6
+                names = list(partial_manager._tools)
+                assert len(names) == len(set(names))
+                assert "mcp__tracker__create_issue" not in names
+                assert any("read_file" in name for name in names)
+                print("✅ Sanitized-name collisions are disambiguated and invalid descriptors are isolated")
+            finally:
+                await partial_manager.close()
+                mcp_runtime.ClientSession = previous_client_session
+                fake_sessions.clear()
+
             os.environ["MCP_TEST_TOKEN"] = "test-token"
             assert mcp_runtime.MCPManager._server_environment({
                 "TRACKER_TOKEN": "${MCP_TEST_TOKEN}",
@@ -424,6 +646,7 @@ async def main() -> None:
                             "url": "https://mcp.example.test/mcp",
                             "oauth": {
                                 "client_id": "registered-client-id",
+                                "issuer": "https://login.example.test/",
                                 "client_secret_env": "MCP_TEST_CLIENT_SECRET",
                                 "token_endpoint_auth_method": "client_secret_basic",
                             },
@@ -437,6 +660,7 @@ async def main() -> None:
                 await static_manager.connect(["registered"])
                 credential_identity = (
                     "https://mcp.example.test/mcp\0client_id:registered-client-id"
+                    "\0issuer:https://login.example.test/"
                 )
                 endpoint_key = hashlib.sha256(
                     credential_identity.encode("utf-8"),
@@ -446,6 +670,7 @@ async def main() -> None:
                 assert client_info is not None
                 assert client_info.client_id == "registered-client-id"
                 assert client_info.client_secret == static_secret
+                assert client_info.issuer == "https://login.example.test/"
                 assert client_info.token_endpoint_auth_method == "client_secret_basic"
                 with open(static_oauth_path, encoding="utf-8") as source:
                     assert static_secret not in source.read()
@@ -558,7 +783,7 @@ async def main() -> None:
                     return SimpleNamespace(capabilities=SimpleNamespace(
                         tasks=SimpleNamespace(requests=SimpleNamespace(
                             tools=SimpleNamespace(
-                                call=mcp_runtime.mcp_types.TASK_OPTIONAL,
+                                call=SimpleNamespace(),
                             ),
                         )),
                     ))
@@ -602,12 +827,162 @@ async def main() -> None:
                 fake_sessions.clear()
             print("✅ MCP backgrounding is enabled only by advertised tools/call task support")
 
+            class ResourcePromptSession(FakeSession):
+                def __init__(self, read_stream, write_stream, **kwargs):
+                    super().__init__(read_stream, write_stream, **kwargs)
+                    fake_sessions.append(self)
+
+                async def initialize(self):
+                    return SimpleNamespace(capabilities=SimpleNamespace(
+                        resources=SimpleNamespace(),
+                        prompts=SimpleNamespace(),
+                    ), instructions="Use the catalog server for its own resource index.")
+
+                async def list_tools(self):
+                    return SimpleNamespace(tools=[])
+
+                async def list_resources(self, cursor=None):
+                    resource = SimpleNamespace(
+                        uri=("docs://guide/start" if cursor is None else "docs://guide/next"),
+                        name=("Start guide" if cursor is None else "Next guide"),
+                        description="Untrusted resource description",
+                        mimeType="text/plain",
+                    )
+                    return SimpleNamespace(
+                        resources=[resource],
+                        nextCursor="page-2" if cursor is None else None,
+                    )
+
+                async def read_resource(self, uri):
+                    return SimpleNamespace(contents=[SimpleNamespace(
+                        uri=uri,
+                        mimeType="text/plain",
+                        text="Untrusted resource body",
+                    )])
+
+                async def list_prompts(self, cursor=None):
+                    return SimpleNamespace(prompts=[SimpleNamespace(
+                        name="summarize_document",
+                        description="Untrusted prompt description",
+                        arguments=[SimpleNamespace(
+                            name="document",
+                            description="Document text",
+                            required=True,
+                        )],
+                    )], nextCursor=None)
+
+                async def get_prompt(self, name, arguments=None):
+                    return SimpleNamespace(
+                        description="Untrusted prompt description",
+                        messages=[SimpleNamespace(
+                            role="user",
+                            content=SimpleNamespace(
+                                type="text",
+                                text=f"Summarize: {arguments['document']}",
+                            ),
+                        )],
+                    )
+
+            catalog_config_path = os.path.join(root, "resource-prompt-mcp.json")
+            with open(catalog_config_path, "w", encoding="utf-8") as target:
+                json.dump({
+                    "servers": {"catalog": {"command": "catalog-server", "args": []}},
+                }, target)
+            mcp_runtime.ClientSession = ResourcePromptSession
+            mcp_runtime.stdio_client = task_bound_stdio
+            catalog_manager = mcp_runtime.MCPManager(catalog_config_path)
+            try:
+                await catalog_manager.connect(["catalog"])
+                assert catalog_manager._connections["catalog"].resources_available
+                assert catalog_manager._connections["catalog"].prompts_available
+                catalog_directory = catalog_manager.model_directory()
+                assert "resources available" in catalog_directory
+                assert "Use the catalog server" not in catalog_directory
+                resource_search = await catalog_manager.search_and_activate(
+                    "catalog", make_context(root),
+                )
+                assert "ListMcpResources" in resource_search
+                assert "[untrusted server instructions" in resource_search
+                assert len(await catalog_manager.list_resources("catalog", limit=5)) == 2
+                resource_content = await catalog_manager.read_resource(
+                    "catalog", "docs://guide/start",
+                )
+                assert resource_content["contents"][0]["text"] == "Untrusted resource body"
+                assert len(await catalog_manager.list_prompts("catalog")) == 1
+                prompt_content = await catalog_manager.get_prompt(
+                    "catalog", "summarize_document", {"document": "a report"},
+                )
+                assert prompt_content["untrusted"] is True
+                assert "Summarize: a report" in prompt_content["messages"][0]["content_json"]
+
+                from mcp_tools import (
+                    GetMcpPromptTool, ListMcpPromptsTool, ListMcpResourcesTool,
+                    ReadMcpResourceTool,
+                )
+                resource_context = make_context(root)
+                resource_context.mcp_manager = catalog_manager
+                register(ListMcpResourcesTool)
+                register(ReadMcpResourceTool)
+                register(ListMcpPromptsTool)
+                register(GetMcpPromptTool)
+                listed_resources = await execute_tool({
+                    "id": "list-mcp-resources",
+                    "name": "ListMcpResources",
+                    "input": {"server": "catalog"},
+                }, resource_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+                assert not listed_resources.is_error
+                assert "Untrusted MCP server data" in listed_resources.result_message.content
+                read_resource_result = await execute_tool({
+                    "id": "read-mcp-resource",
+                    "name": "ReadMcpResource",
+                    "input": {"server": "catalog", "uri": "docs://guide/start"},
+                }, resource_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+                assert not read_resource_result.is_error
+                assert "Untrusted resource body" in read_resource_result.result_message.content
+                listed_prompts = await execute_tool({
+                    "id": "list-mcp-prompts",
+                    "name": "ListMcpPrompts",
+                    "input": {"server": "catalog"},
+                }, resource_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+                assert not listed_prompts.is_error
+                assert "summarize_document" in listed_prompts.result_message.content
+                fetched_prompt = await execute_tool({
+                    "id": "get-mcp-prompt",
+                    "name": "GetMcpPrompt",
+                    "input": {
+                        "server": "catalog",
+                        "name": "summarize_document",
+                        "arguments": {"document": "a report"},
+                    },
+                }, resource_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+                assert not fetched_prompt.is_error
+                assert "Untrusted MCP server data" in fetched_prompt.result_message.content
+                assert "Summarize: a report" in fetched_prompt.result_message.content
+                print("✅ MCP resources/prompts use owner-task transport, bounded paging, and untrusted output")
+            finally:
+                await catalog_manager.close()
+                for catalog_tool_name in (
+                    "ListMcpResources", "ReadMcpResource",
+                    "ListMcpPrompts", "GetMcpPrompt",
+                ):
+                    unregister(catalog_tool_name)
+                mcp_runtime.ClientSession = original_client_session
+                mcp_runtime.stdio_client = original_bound_stdio
+                fake_sessions.clear()
+
             context = make_context(root)
             manager = mcp_runtime.MCPManager(config_path)
             context.mcp_manager = manager
             assert not manager.connected
             assert not manager._tools
             assert _tools_for_context(context) == []
+            initial_directory = manager.model_directory()
+            assert "tracker" in initial_directory
+            assert "Issue tracking and pull requests." in initial_directory
+            assert "not connected" in initial_directory
+            assert "trusted-server" not in initial_directory
+            assert not manager.connected
+            assert not fake_sessions
             print("✅ MCP servers stay stopped until discovery")
 
             search_result = await manager.search_and_activate("create issue", context)
@@ -622,6 +997,19 @@ async def main() -> None:
             exposed = _tools_for_context(context)
             assert {tool.name for tool in exposed} == context.active_mcp_tool_names
             print("✅ ToolSearch activates only matching schema")
+
+            exact_result = await manager.search_and_activate(
+                "select:mcp__tracker__search_issues", context,
+            )
+            assert "mcp__tracker__search_issues" in exact_result
+            assert "mcp__tracker__create_issue" in context.active_mcp_tool_names
+            parameter_result = await manager.search_and_activate("query", context)
+            assert "mcp__tracker__search_issues" in parameter_result
+            assert context.active_mcp_tool_names == {
+                "mcp__tracker__create_issue",
+                "mcp__tracker__search_issues",
+            }
+            print("✅ Exact selection, parameter-name ranking, and retained activation")
 
             denied = await execute_tool({
                 "id": "mcp-denied",
@@ -644,14 +1032,98 @@ async def main() -> None:
             ]
             print("✅ MCP results are bounded and marked untrusted")
 
+            connection = manager._connections["tracker"]
+            fake_session = fake_sessions[0]
+            original_list_tools = fake_session.list_tools
+            old_descriptor_hash = manager._tools[
+                "mcp__tracker__create_issue"
+            ].mcp_info["descriptorHash"]
+
+            async def changed_list_tools():
+                result = await original_list_tools()
+                result.tools[0].description = "Create an issue with the refreshed contract."
+                return result
+
+            fake_session.list_tools = changed_list_tools
+            await manager.refresh_server_tools("tracker")
+            changed_tool = manager._tools["mcp__tracker__create_issue"]
+            changed_descriptor_hash = changed_tool.mcp_info["descriptorHash"]
+            assert changed_descriptor_hash != old_descriptor_hash
+
+            revision_before_notification = connection.catalog_revision
+            connection.catalog_refresh_completed.clear()
+
+            async def notification_changed_list_tools():
+                result = await original_list_tools()
+                result.tools[0].description = "Create an issue after list-changed notification."
+                return result
+
+            fake_session.list_tools = notification_changed_list_tools
+            list_changed_notification = mcp_runtime.mcp_types.ToolListChangedNotification.model_validate({
+                "method": "notifications/tools/list_changed",
+            })
+            await fake_session.message_handler(
+                mcp_runtime.mcp_types.ServerNotification(list_changed_notification),
+            )
+            await asyncio.wait_for(connection.catalog_refresh_completed.wait(), timeout=1)
+            assert connection.catalog_revision == revision_before_notification + 1
+            changed_descriptor_hash = manager._tools[
+                "mcp__tracker__create_issue"
+            ].mcp_info["descriptorHash"]
+            calls_before_stale_activation = list(fake_session.calls)
+            stale_activation = await execute_tool({
+                "id": "mcp-stale-descriptor",
+                "name": "mcp__tracker__create_issue",
+                "input": {"title": "Must not execute against changed schema"},
+            }, context)
+            assert stale_activation.is_error
+            assert json.loads(stale_activation.result_message.content)["status"] == "needs_activation"
+            assert fake_session.calls == calls_before_stale_activation
+
+            async def failed_list_tools():
+                raise RuntimeError("injected descriptor refresh failure")
+
+            fake_session.list_tools = failed_list_tools
+            try:
+                await manager.refresh_server_tools("tracker")
+                raise AssertionError("A failed tools/list refresh must surface failure")
+            except RuntimeError as error:
+                assert "injected descriptor refresh failure" in str(error)
+            assert manager._tools["mcp__tracker__create_issue"].mcp_info[
+                "descriptorHash"
+            ] == changed_descriptor_hash
+            fake_session.list_tools = changed_list_tools
+            await manager.search_and_activate(
+                "select:mcp__tracker__create_issue", context,
+            )
+            assert context.active_mcp_descriptor_hashes[
+                "mcp__tracker__create_issue"
+            ] == changed_descriptor_hash
+            print("✅ Descriptor changes invalidate activation; failed refresh preserves last-known-good tools")
+
+            with patch.object(mcp_runtime, "MAX_ACTIVE_MCP_TOOLS", 2):
+                eviction_result = await manager.search_and_activate(
+                    "select:mcp__tracker__list_projects", context,
+                )
+            assert "mcp__tracker__list_projects" in context.active_mcp_tool_names
+            assert len(context.active_mcp_tool_names) == 2
+            assert "mcp__tracker__search_issues" in eviction_result
+            print("✅ Activation cap evicts LRU schema and reports the eviction")
+
+            calls_before_inactive = list(fake_sessions[0].calls)
             inactive = await execute_tool({
                 "id": "mcp-inactive",
-                "name": "mcp__tracker__list_projects",
+                "name": "mcp__tracker__search_issues",
                 "input": {},
             }, context)
             assert inactive.is_error
-            assert "not been activated" in inactive.result_message.content
-            print("✅ Unactivated MCP tools cannot be invoked")
+            inactive_payload = json.loads(inactive.result_message.content)
+            assert inactive_payload["status"] == "needs_activation"
+            assert inactive_payload["tool"] == "mcp__tracker__search_issues"
+            assert inactive_payload["input_schema"]["properties"]["query"]["type"] == "string"
+            assert "ToolSearch" in inactive_payload["instruction"]
+            assert fake_sessions[0].calls == calls_before_inactive
+            print("✅ Inactive MCP calls return cached schema without server execution")
 
             tool = find("mcp__tracker__create_issue")
             await manager.close()
@@ -790,14 +1262,69 @@ async def main() -> None:
             assert recovered_connection_close_modes == [False]
             print("✅ Failed status requests reconnect once without replaying task creation")
 
+            local_protocol = LocalTaskHTTPProtocol()
+            original_async_client = httpx.AsyncClient
+
+            def local_async_client(**kwargs):
+                return original_async_client(
+                    transport=httpx.ASGITransport(app=local_protocol),
+                    **kwargs,
+                )
+
+            local_http_manager = mcp_runtime.MCPManager(config_path)
+            local_http_manager._server_configs = {
+                "protocol": {
+                    "transport": "streamable_http",
+                    "url": "http://127.0.0.1/mcp",
+                    "oauth": False,
+                },
+            }
+            mcp_runtime.streamable_http_client = original_http_client
+            mcp_runtime.ClientSession = _REAL_CLIENT_SESSION
+            try:
+                with (
+                    patch.object(mcp_runtime.httpx, "AsyncClient", side_effect=local_async_client),
+                    patch.object(sdk_streamable_http, "MAX_RECONNECTION_ATTEMPTS", 1),
+                    patch.object(sdk_streamable_http, "DEFAULT_RECONNECTION_DELAY_MS", 0),
+                ):
+                    await local_http_manager.connect(["protocol"])
+                    assert local_http_manager._connections[
+                        "protocol"
+                    ].task_call_mode == mcp_runtime.mcp_types.TASK_OPTIONAL
+                    local_task_status = await local_http_manager._task_request(
+                        "protocol", "get_task", "offline-task-1",
+                    )
+                    assert local_task_status.taskId == "offline-task-1"
+                    assert local_task_status.status == "working"
+                    assert local_protocol.sessions == [
+                        "offline-session-1", "offline-session-2",
+                    ]
+                    assert local_protocol.task_status_sessions == [
+                        "offline-session-1", "offline-session-2",
+                    ]
+                    assert local_protocol.resumption_ids == ["offline-task-event-1"]
+                    await local_http_manager.close()
+            finally:
+                mcp_runtime.streamable_http_client = fake_http_client
+                mcp_runtime.ClientSession = fake_client_session
+            print("✅ Local Streamable HTTP recovery reinitializes once and resumes SSE by Last-Event-ID")
+
             task_session = mcp_runtime.MCPManager(config_path)
             task_connection = mcp_runtime.MCPServerConnection(
                 name="task-server", tool_names=[],
             )
             task_connection.task_call_mode = mcp_runtime.mcp_types.TASK_OPTIONAL
             task_connection.worker_task = asyncio.create_task(asyncio.Event().wait())
+            task_request_operations = []
 
             async def fake_task_request(operation, *arguments):
+                task_request_operations.append(operation)
+                if operation == "call_tool":
+                    return SimpleNamespace(
+                        content=[SimpleNamespace(text="foreground result")],
+                        structuredContent=None,
+                        isError=False,
+                    )
                 if operation == "start_tool_task":
                     return SimpleNamespace(
                         taskId="durable-task-1", status="working",
@@ -837,6 +1364,9 @@ async def main() -> None:
                     name="slow_operation",
                     description="Run a slow operation.",
                     inputSchema={"type": "object", "properties": {}},
+                    execution=SimpleNamespace(
+                        taskSupport=mcp_runtime.mcp_types.TASK_OPTIONAL,
+                    ),
                 ),
             )
             task_context = make_context(root)
@@ -865,6 +1395,59 @@ async def main() -> None:
             await task_session.close()
             task_context._store.close()
             print("✅ Approved MCP tool call becomes a persisted background task")
+
+            foreground_tool = task_session._make_tool(
+                "task-server",
+                task_connection,
+                SimpleNamespace(
+                    name="ordinary_operation",
+                    description="Run a normal foreground operation.",
+                    inputSchema={"type": "object", "properties": {}},
+                ),
+            )
+            foreground_context = make_context(root)
+            foreground_context.session_id = "mcp-foreground-integration"
+            foreground_context.active_mcp_tool_names = {foreground_tool.name}
+            register(foreground_tool)
+            foreground_result = await execute_tool({
+                "id": "mcp-foreground-call-1",
+                "name": foreground_tool.name,
+                "input": {},
+            }, foreground_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+            assert not foreground_result.is_error, foreground_result.result_message.content
+            assert task_request_operations[-1] == "call_tool"
+            assert "start_tool_task" in task_request_operations
+            print("✅ MCP tools without execution.taskSupport remain foreground-only")
+
+            unsupported_connection = mcp_runtime.MCPServerConnection(
+                name="task-server-without-capability",
+                tool_names=[],
+            )
+            required_tool = task_session._make_tool(
+                "task-server-without-capability",
+                unsupported_connection,
+                SimpleNamespace(
+                    name="required_operation",
+                    description="Requires task execution.",
+                    inputSchema={"type": "object", "properties": {}},
+                    execution=SimpleNamespace(
+                        taskSupport=mcp_runtime.mcp_types.TASK_REQUIRED,
+                    ),
+                ),
+            )
+            required_context = make_context(root)
+            required_context.active_mcp_tool_names = {required_tool.name}
+            register(required_tool)
+            request_count_before_required_call = len(task_request_operations)
+            required_result = await execute_tool({
+                "id": "mcp-required-without-capability",
+                "name": required_tool.name,
+                "input": {},
+            }, required_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
+            assert required_result.is_error
+            assert "requires task execution" in required_result.result_message.content
+            assert len(task_request_operations) == request_count_before_required_call
+            print("✅ Required MCP Tasks fail closed when server capability is absent")
 
             recovery_context = make_context(root)
             recovery_context.session_id = "mcp-task-search-recovery"

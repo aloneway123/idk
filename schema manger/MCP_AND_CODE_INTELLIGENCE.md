@@ -1,6 +1,6 @@
 # MCP And Code Intelligence
 
-Updated: 2026-11-20.
+Updated: 2026-11-28.
 
 ## Design
 
@@ -72,7 +72,7 @@ Without `client_metadata_url`, the OAuth SDK uses its registration compatibility
 
 For Chainlit behind a remote browser (for example, Codespaces), configure the public HTTPS callback URL with `AGENT_MCP_OAUTH_REDIRECT_URI=https://<forwarded-host>/oauth/callback`, or set `oauth.redirect_uri` on an individual server. The callback host must route to the Chainlit server on port 8000. Chainlit posts the provider authorization link in the chat, and its `/oauth/callback` route delivers the redirect to the pending connection after validating OAuth state. CIMD metadata must list this exact public redirect URI; dynamic registration must allow it. Servers that disable DCR may instead use `oauth.client_id` with optional `oauth.client_secret_env` and `oauth.token_endpoint_auth_method`; the referenced secret is loaded from the process environment and pre-registered client info is stored in the OS keyring. Keep the app private and use a host with an available OS credential store. Without this setting, the existing loopback callback remains in use.
 
-Remote MCP URLs must use HTTPS; HTTP is accepted only for loopback development endpoints. URLs containing user information, query strings, or fragments are rejected. OAuth callbacks bind only to `127.0.0.1`, validate state, and reject a returned issuer that does not match discovered authorization-server metadata. The SDK's `mcp` dependency is constrained to `<2.0.0` because the currently included `langchain-mcp-adapters` requires MCP SDK 1.x; the client callback validates `iss` at the loopback boundary.
+Remote MCP URLs must use HTTPS; HTTP is accepted only for loopback development endpoints. URLs containing user information, query strings, or fragments are rejected. OAuth callbacks bind only to `127.0.0.1`, validate state, and reject a returned issuer that does not match discovered authorization-server metadata. The unused `langchain-mcp-adapters` requirement was removed after a source-only search found no runtime import. The SDK remains constrained to MCP 1.x by the direct requirement and FastMCP server extras; upgrade those constraints together only after local protocol fixtures validate the modern adapter. The client callback validates `iss` at the loopback boundary.
 
 In the Textual UI, open **MCP connections** or press `Ctrl+5` to add a local stdio command or remote HTTPS endpoint, connect/disconnect a saved server, or remove its configuration. The UI confirms before launching a local process or contacting a remote endpoint. Stdio arguments are parsed as an argv list and are never passed through a shell. Connector configuration is atomically saved with mode `0600`; raw credentials are not accepted by this form. Environment-backed stdio secrets should be referenced as `${NAME}` in a manually edited user config. Removing a connector does not revoke provider-side OAuth grants.
 

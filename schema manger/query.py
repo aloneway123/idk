@@ -312,6 +312,21 @@ async def query_loop(
         messages = state.messages
         user_context_for_query = dict(params.user_context)
         if ctx is not None:
+            mcp_manager = getattr(ctx, "mcp_manager", None)
+            if mcp_manager is not None:
+                try:
+                    user_context_for_query["MCP capability directory"] = (
+                        mcp_manager.model_directory()
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "MCP directory rendering failed: %s",
+                        type(error).__name__,
+                    )
+                    user_context_for_query["MCP capability directory"] = (
+                        "MCP directory is temporarily unavailable; use ToolSearch "
+                        "only for a user-configured external capability."
+                    )
             memory_events: list[dict[str, object]] = []
             memory_context = await build_memory_injection(
                 messages, ctx, params.query_source,
@@ -792,12 +807,17 @@ def _tools_for_context(context: ToolUseContext | None) -> list:
     tools = all_tools()
     allowed = getattr(context, "allowed_tool_names", None)
     active_mcp = getattr(context, "active_mcp_tool_names", set())
+    active_mcp_hashes = getattr(context, "active_mcp_descriptor_hashes", None)
     available = []
     for tool in tools:
         if allowed is not None and tool.name not in allowed:
             continue
         if getattr(tool, "is_mcp", False) and tool.name not in active_mcp:
             continue
+        if getattr(tool, "is_mcp", False) and isinstance(active_mcp_hashes, dict):
+            descriptor_hash = (getattr(tool, "mcp_info", None) or {}).get("descriptorHash")
+            if active_mcp_hashes.get(tool.name) != descriptor_hash:
+                continue
         try:
             if tool.is_enabled():
                 available.append(tool)

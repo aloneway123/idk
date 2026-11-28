@@ -114,13 +114,33 @@ async def execute_tool(
             tool_use_id, tool_name,
             f"Tool {tool_name} is not available in this task context.",
         )
-    if (
+    active_mcp_hashes = getattr(context, "active_mcp_descriptor_hashes", None)
+    descriptor_hash = (getattr(tool, "mcp_info", None) or {}).get("descriptorHash")
+    needs_mcp_activation = (
         getattr(tool, "is_mcp", False)
-        and tool_name not in getattr(context, "active_mcp_tool_names", set())
-    ):
+        and (
+            tool_name not in getattr(context, "active_mcp_tool_names", set())
+            or (
+                isinstance(active_mcp_hashes, dict)
+                and active_mcp_hashes.get(tool_name) != descriptor_hash
+            )
+        )
+    )
+    if needs_mcp_activation:
+        schema = getattr(tool, "input_json_schema", None)
+        schema_json = json.dumps(schema, ensure_ascii=True) if isinstance(schema, dict) else "{}"
+        recovery = {
+            "status": "needs_activation",
+            "tool": tool_name,
+            "input_schema": schema if len(schema_json) <= 8_000 else None,
+            "instruction": (
+                f"Call ToolSearch with 'select:{tool_name}' to activate this exact schema, "
+                "then retry the tool call. This attempt did not contact the MCP server."
+            ),
+        }
         return _error_result(
             tool_use_id, tool_name,
-            f"MCP tool {tool_name} has not been activated by ToolSearch in this context.",
+            json.dumps(recovery, ensure_ascii=True, separators=(",", ":")),
         )
 
     # ── 2. Abort check (before doing any work) ──

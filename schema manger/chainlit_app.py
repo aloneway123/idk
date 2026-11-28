@@ -20,7 +20,7 @@ from background_tasks import (
 from api import get_active_model, list_models, set_active_model
 from execute import execute_tool
 from messages import AssistantMessage, ProgressMessage, ToolResultMessage, create_user_message
-from mcp_runtime import format_connection_error
+from mcp_runtime import format_connection_error, validate_oauth_issuer
 from query import QueryParams, query
 from query_transitions import Terminal
 from registry import all_tools
@@ -156,6 +156,12 @@ def _mcp_settings_form(values: dict[str, Any] | None = None):
                     label="Pre-registered OAuth client ID (optional)",
                     initial=values.get("mcp_client_id", ""),
                 ),
+                TextInput(
+                    id="mcp_oauth_issuer",
+                    label="Authorization server issuer (required for pre-registered client)",
+                    placeholder="https://login.example.com/",
+                    initial=values.get("mcp_oauth_issuer", ""),
+                ),
                 Select(
                     id="mcp_token_auth_method",
                     label="Token endpoint authentication",
@@ -254,6 +260,7 @@ async def _save_mcp_form(settings: dict[str, Any]) -> None:
                 oauth: dict[str, str] = {}
                 metadata_url = str(settings.get("mcp_client_metadata_url", "")).strip()
                 client_id = str(settings.get("mcp_client_id", "")).strip()
+                issuer = str(settings.get("mcp_oauth_issuer", "")).strip()
                 auth_method = settings.get("mcp_token_auth_method", "none")
                 secret_env = str(settings.get("mcp_client_secret_env", "")).strip()
                 redirect_uri = str(settings.get("mcp_redirect_uri", "")).strip()
@@ -262,8 +269,16 @@ async def _save_mcp_form(settings: dict[str, Any]) -> None:
                 if metadata_url:
                     oauth["client_metadata_url"] = metadata_url
                 if client_id:
+                    if not issuer:
+                        raise ValueError(
+                            "Enter the authorization-server issuer for a pre-registered client"
+                        )
+                    issuer = validate_oauth_issuer(issuer)
                     oauth["client_id"] = client_id
+                    oauth["issuer"] = issuer
                     oauth["token_endpoint_auth_method"] = auth_method
+                elif issuer:
+                    raise ValueError("An authorization-server issuer requires a pre-registered client ID")
                 if auth_method != "none" and not secret_env:
                     raise ValueError("Set the client-secret environment variable name")
                 if secret_env:
