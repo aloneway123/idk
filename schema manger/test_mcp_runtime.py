@@ -528,6 +528,10 @@ async def main() -> None:
             previous_client_session = mcp_runtime.ClientSession
             mcp_runtime.ClientSession = PartialDescriptorSession
             partial_manager = mcp_runtime.MCPManager(partial_config_path)
+            partial_store = Store(os.path.join(root, "partial-catalog.db"))
+            partial_manager.bind_catalog_store(partial_store, root)
+            restarted_partial_manager = None
+            partial_manager_closed = False
             try:
                 await partial_manager.connect()
                 assert partial_manager.connected
@@ -538,8 +542,30 @@ async def main() -> None:
                 assert "mcp__tracker__create_issue" not in names
                 assert any("read_file" in name for name in names)
                 print("✅ Sanitized-name collisions are disambiguated and invalid descriptors are isolated")
-            finally:
+                target_tool = next(
+                    tool for tool in partial_manager._tools.values()
+                    if tool.mcp_info["serverName"] == "collision.server"
+                    and tool.mcp_info["toolName"] == "read_file"
+                )
+                target_name = target_tool.name
                 await partial_manager.close()
+                partial_manager_closed = True
+                sessions_before_restart_search = len(fake_sessions)
+                restarted_partial_manager = mcp_runtime.MCPManager(partial_config_path)
+                restarted_partial_manager.bind_catalog_store(partial_store, root)
+                restart_result = await restarted_partial_manager.search_and_activate(
+                    f"select:{target_name}", make_context(root),
+                )
+                assert target_name in restart_result
+                assert list(restarted_partial_manager._connections) == ["collision.server"]
+                assert len(fake_sessions) == sessions_before_restart_search + 1
+                print("✅ Exact selection resolves persisted collision-safe names after restart")
+            finally:
+                if restarted_partial_manager is not None:
+                    await restarted_partial_manager.close()
+                if not partial_manager_closed:
+                    await partial_manager.close()
+                partial_store.close()
                 mcp_runtime.ClientSession = previous_client_session
                 fake_sessions.clear()
 
@@ -972,6 +998,8 @@ async def main() -> None:
 
             context = make_context(root)
             manager = mcp_runtime.MCPManager(config_path)
+            catalog_store = Store(os.path.join(root, "mcp-catalog.db"))
+            manager.bind_catalog_store(catalog_store, root)
             context.mcp_manager = manager
             assert not manager.connected
             assert not manager._tools
@@ -989,6 +1017,12 @@ async def main() -> None:
             assert manager.connected
             assert len(fake_sessions) == 1
             assert len(manager._tools) == 3
+            persisted_catalogs = catalog_store.get_mcp_catalog_snapshots(root)
+            assert len(persisted_catalogs) == 1
+            assert persisted_catalogs[0]["protocol_generation"] == (
+                "legacy-initialize-session-v1"
+            )
+            assert "access_token" not in json.dumps(persisted_catalogs[0])
             assert "mcp__tracker__create_issue" in search_result
             assert context.active_mcp_tool_names == {
                 "mcp__tracker__create_issue",
@@ -997,6 +1031,17 @@ async def main() -> None:
             exposed = _tools_for_context(context)
             assert {tool.name for tool in exposed} == context.active_mcp_tool_names
             print("✅ ToolSearch activates only matching schema")
+
+            prior_connection_count = len(fake_sessions)
+            restarted_manager = mcp_runtime.MCPManager(config_path)
+            restarted_manager.bind_catalog_store(catalog_store, root)
+            restarted_directory = restarted_manager.model_directory()
+            assert not restarted_manager.connected
+            assert "mcp__tracker__create_issue" in restarted_directory
+            assert "cached catalog is stale" in restarted_directory
+            assert len(fake_sessions) == prior_connection_count
+            await restarted_manager.close()
+            print("✅ Restarted MCP directory restores stale names without connecting")
 
             exact_result = await manager.search_and_activate(
                 "select:mcp__tracker__search_issues", context,
@@ -1092,13 +1137,26 @@ async def main() -> None:
             assert manager._tools["mcp__tracker__create_issue"].mcp_info[
                 "descriptorHash"
             ] == changed_descriptor_hash
+            stale_snapshot = catalog_store.get_mcp_catalog_snapshots(root)[0]
+            assert stale_snapshot["stale"] is True
+            assert stale_snapshot["descriptors"][0]["description"] == (
+                "Create an issue after list-changed notification."
+            )
             fake_session.list_tools = changed_list_tools
             await manager.search_and_activate(
                 "select:mcp__tracker__create_issue", context,
             )
+            retried_descriptor_hash = manager._tools[
+                "mcp__tracker__create_issue"
+            ].mcp_info["descriptorHash"]
             assert context.active_mcp_descriptor_hashes[
                 "mcp__tracker__create_issue"
-            ] == changed_descriptor_hash
+            ] == retried_descriptor_hash
+            fresh_snapshot = catalog_store.get_mcp_catalog_snapshots(root)[0]
+            assert fresh_snapshot["stale"] is False
+            assert fresh_snapshot["descriptors"][0]["description"] == (
+                "Create an issue with the refreshed contract."
+            )
             print("✅ Descriptor changes invalidate activation; failed refresh preserves last-known-good tools")
 
             with patch.object(mcp_runtime, "MAX_ACTIVE_MCP_TOOLS", 2):
@@ -1127,6 +1185,7 @@ async def main() -> None:
 
             tool = find("mcp__tracker__create_issue")
             await manager.close()
+            catalog_store.close()
             assert not manager.connected
             assert find("mcp__tracker__create_issue") is None
             assert tool is not None

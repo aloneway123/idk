@@ -1,6 +1,15 @@
 # Schema Manager Current State
 
-Last updated: 2026-11-28. This snapshot is the source of truth for the current working tree; older roadmap notes below are historical and may be superseded.
+Last updated: 2026-12-03. This snapshot is the source of truth for the current working tree; older roadmap notes below are historical and may be superseded.
+
+## Current Handoff (2026-12-03)
+
+- **MCP discovery and catalog:** the bounded model-visible directory, exact/keyword ToolSearch, inactive-schema recovery, descriptor hashing, collision-safe names, and legacy list-changed refresh are implemented. Project-scoped SQLite catalog snapshots persist validated descriptors and safe metadata with a content hash. After restart, cached names are shown as stale metadata only; no server is connected and cached tools are not callable until approved discovery. Exact selection resolves collision-hashed cached names to the right server. Failed refreshes preserve the last good snapshot and mark it stale.
+- **MCP verification:** `test_mcp_runtime.py`, `test_store.py`, and `test_query.py` pass after correcting a stale test expectation. The test now compares activation against the descriptor from the successful retry refresh. No configured/live MCP server or provider was contacted.
+- **Remaining MCP work:** the runtime remains the legacy MCP 1.x initialize/session client. Modern stateless protocol support, modern OAuth step-up/elicitation, `subscriptions/listen`, full auth/catalog lifecycle state, token/search measurement, and current-protocol failure semantics remain unimplemented. MCP 2.3.0 and FastMCP 4.2.6 are available together, but current Chainlit/LangChain MCP dependencies still pin MCP 1.x and the existing runtime needs an adapter rewrite; see the MCP status in `memory/plan_mode.md`.
+- **Process handles:** the Nov 27 implementation and focused offline suites cover ownership, quotas, sandboxed worker Bash, MCP Task recovery, restart orphaning, cancellation, and wake delivery. Windows process-tree termination remains unverified in this Linux environment.
+
+The Nov 28 handoff below remains historical context. The Dec 3 status above supersedes its MCP catalog and verification statements.
 
 ## Current Handoff (2026-11-28)
 

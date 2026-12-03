@@ -315,6 +315,13 @@ async def query_loop(
             mcp_manager = getattr(ctx, "mcp_manager", None)
             if mcp_manager is not None:
                 try:
+                    bind_catalog_store = getattr(
+                        mcp_manager, "bind_catalog_store", None,
+                    )
+                    store = getattr(ctx, "_store", None)
+                    project_root = getattr(ctx, "project_root", None)
+                    if callable(bind_catalog_store) and store is not None and project_root:
+                        bind_catalog_store(store, project_root)
                     user_context_for_query["MCP capability directory"] = (
                         mcp_manager.model_directory()
                     )

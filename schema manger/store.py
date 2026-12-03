@@ -210,6 +210,19 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
 CREATE INDEX IF NOT EXISTS idx_workflow_runs
     ON workflow_runs(project_root, workflow_id, version, succeeded);
 
+CREATE TABLE IF NOT EXISTS mcp_catalog_snapshots (
+    project_root       TEXT NOT NULL,
+    server_name        TEXT NOT NULL,
+    protocol_generation TEXT NOT NULL,
+    catalog_revision   INTEGER NOT NULL,
+    snapshot_hash      TEXT NOT NULL,
+    payload            TEXT NOT NULL,
+    stale              INTEGER NOT NULL DEFAULT 0,
+    last_error         TEXT,
+    fetched_at         REAL NOT NULL,
+    PRIMARY KEY (project_root, server_name)
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     content,
     content='messages',
@@ -1036,6 +1049,161 @@ class Store:
                 "refusing to launch it again"
             )
         return task
+
+    def save_mcp_catalog_snapshot(
+        self,
+        project_root: str,
+        server_name: str,
+        snapshot: dict[str, Any],
+    ) -> None:
+        allowed_fields = {
+            "schema_version", "server_identity", "protocol_generation",
+            "catalog_revision", "capabilities", "instructions", "descriptors",
+        }
+        if (
+            not isinstance(server_name, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", server_name)
+            or not isinstance(snapshot, dict)
+            or set(snapshot) - allowed_fields
+            or snapshot.get("schema_version") != "1.0"
+        ):
+            raise ValueError("Invalid MCP catalog snapshot envelope")
+        identity = snapshot.get("server_identity")
+        protocol = snapshot.get("protocol_generation")
+        revision = snapshot.get("catalog_revision")
+        capabilities = snapshot.get("capabilities", [])
+        instructions = snapshot.get("instructions")
+        descriptors = snapshot.get("descriptors")
+        if (
+            not isinstance(identity, str) or identity != server_name or len(identity) > 128
+            or not isinstance(protocol, str) or not protocol or len(protocol) > 80
+            or type(revision) is not int or revision < 1
+            or not isinstance(capabilities, list) or len(capabilities) > 32
+            or any(not isinstance(item, str) or len(item) > 80 for item in capabilities)
+            or (instructions is not None and (
+                not isinstance(instructions, str) or len(instructions) > 2_000
+            ))
+            or not isinstance(descriptors, list) or len(descriptors) > 500
+        ):
+            raise ValueError("MCP catalog snapshot metadata is invalid or oversized")
+
+        clean_descriptors = []
+        descriptor_fields = {
+            "tool_name", "remote_name", "description", "input_schema", "task_support",
+        }
+        for descriptor in descriptors:
+            if not isinstance(descriptor, dict) or set(descriptor) - descriptor_fields:
+                raise ValueError("MCP catalog descriptor contains unsupported fields")
+            tool_name = descriptor.get("tool_name")
+            remote_name = descriptor.get("remote_name")
+            description = descriptor.get("description", "")
+            input_schema = descriptor.get("input_schema")
+            task_support = descriptor.get("task_support")
+            if (
+                not isinstance(tool_name, str) or not tool_name or len(tool_name) > 128
+                or not isinstance(remote_name, str) or not remote_name or len(remote_name) > 128
+                or not isinstance(description, str) or len(description) > 2_000
+                or not isinstance(input_schema, dict)
+                or len(json.dumps(input_schema, ensure_ascii=True)) > 64_000
+                or task_support not in {None, "optional", "required"}
+            ):
+                raise ValueError("MCP catalog descriptor is invalid or oversized")
+            clean_descriptors.append({
+                "tool_name": tool_name,
+                "remote_name": remote_name,
+                "description": description,
+                "input_schema": input_schema,
+                "task_support": task_support,
+            })
+
+        payload = {
+            "schema_version": "1.0",
+            "server_identity": identity,
+            "protocol_generation": protocol,
+            "catalog_revision": revision,
+            "capabilities": sorted(set(capabilities)),
+            "instructions": instructions,
+            "descriptors": clean_descriptors,
+        }
+        encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True)
+        if len(encoded) > 2_000_000:
+            raise ValueError("MCP catalog snapshot exceeds the 2 MiB limit")
+        snapshot_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        with self.db:
+            self.db.execute(
+                "INSERT INTO mcp_catalog_snapshots "
+                "(project_root, server_name, protocol_generation, catalog_revision, "
+                "snapshot_hash, payload, stale, last_error, fetched_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?) "
+                "ON CONFLICT(project_root, server_name) DO UPDATE SET "
+                "protocol_generation = excluded.protocol_generation, "
+                "catalog_revision = excluded.catalog_revision, "
+                "snapshot_hash = excluded.snapshot_hash, payload = excluded.payload, "
+                "stale = 0, last_error = NULL, fetched_at = excluded.fetched_at",
+                (
+                    canonical_root, server_name, protocol, revision,
+                    snapshot_hash, encoded, time.time(),
+                ),
+            )
+
+    def get_mcp_catalog_snapshots(self, project_root: str) -> list[dict[str, Any]]:
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        rows = self.db.execute(
+            "SELECT server_name, snapshot_hash, payload, stale, last_error, fetched_at "
+            "FROM mcp_catalog_snapshots WHERE project_root = ? ORDER BY server_name",
+            (canonical_root,),
+        ).fetchall()
+        snapshots = []
+        for row in rows:
+            encoded = row["payload"]
+            if hashlib.sha256(encoded.encode("utf-8")).hexdigest() != row["snapshot_hash"]:
+                continue
+            try:
+                snapshot = json.loads(encoded)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(snapshot, dict) or snapshot.get("schema_version") != "1.0":
+                continue
+            snapshot.update({
+                "server_name": row["server_name"],
+                "stale": bool(row["stale"]),
+                "last_error": row["last_error"],
+                "fetched_at": float(row["fetched_at"]),
+            })
+            snapshots.append(snapshot)
+        return snapshots
+
+    def mark_mcp_catalog_stale(
+        self,
+        project_root: str,
+        server_name: str,
+        error_class: str | None = None,
+    ) -> bool:
+        safe_error = (
+            error_class
+            if isinstance(error_class, str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", error_class)
+            else None
+        )
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        with self.db:
+            cursor = self.db.execute(
+                "UPDATE mcp_catalog_snapshots SET stale = 1, last_error = ? "
+                "WHERE project_root = ? AND server_name = ?",
+                (safe_error, canonical_root, server_name),
+            )
+        return cursor.rowcount > 0
+
+    def mark_mcp_catalogs_stale(self, project_root: str) -> int:
+        canonical_root = os.path.realpath(os.path.abspath(project_root))
+        with self.db:
+            cursor = self.db.execute(
+                "UPDATE mcp_catalog_snapshots SET stale = 1 "
+                "WHERE project_root = ?",
+                (canonical_root,),
+            )
+        return cursor.rowcount
 
     def claim_tool_execution(
         self,

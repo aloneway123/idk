@@ -110,6 +110,12 @@ def _mcp_settings_form(values: dict[str, Any] | None = None):
                     items={"Remote MCP (HTTPS)": "streamable_http", "Local stdio": "stdio"},
                     initial_value=values.get("mcp_transport", "streamable_http"),
                 ),
+                Select(
+                    id="mcp_protocol_generation",
+                    label="Protocol generation",
+                    items={"Legacy MCP": "legacy", "Modern MCP (stateless)": "modern"},
+                    initial_value=values.get("mcp_protocol_generation", "legacy"),
+                ),
                 TextInput(
                     id="mcp_endpoint",
                     label="MCP endpoint or local command",
@@ -213,6 +219,7 @@ async def _save_mcp_form(settings: dict[str, Any]) -> None:
     name = str(settings.get("mcp_name", "")).strip()
     endpoint = str(settings.get("mcp_endpoint", "")).strip()
     transport = settings.get("mcp_transport")
+    protocol_generation = settings.get("mcp_protocol_generation", "legacy")
     try:
         if manager is None:
             raise RuntimeError("MCP connections are unavailable in this session")
@@ -240,8 +247,12 @@ async def _save_mcp_form(settings: dict[str, Any]) -> None:
             raise ValueError("Connector name and endpoint/command are required")
         if transport not in {"stdio", "streamable_http"}:
             raise ValueError("Choose a supported connector transport")
+        if protocol_generation not in {"legacy", "modern"}:
+            raise ValueError("Choose a supported MCP protocol generation")
 
         config: dict[str, Any] = {"transport": transport}
+        if protocol_generation == "modern":
+            config["protocol_generation"] = "modern"
         description = str(settings.get("mcp_description", "")).strip()
         if description:
             config["description"] = description

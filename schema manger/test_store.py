@@ -104,6 +104,59 @@ def main():
     assert store.count_messages(sid) == 3
     print("✅ Messages persist across reopen OK")
 
+    catalog_snapshot = {
+        "schema_version": "1.0",
+        "server_identity": "tracker",
+        "protocol_generation": "legacy-session-v1",
+        "catalog_revision": 1,
+        "capabilities": ["tools"],
+        "instructions": "Untrusted server guidance.",
+        "descriptors": [{
+            "tool_name": "mcp__tracker__list_issues",
+            "remote_name": "list_issues",
+            "description": "List issues.",
+            "input_schema": {
+                "type": "object",
+                "properties": {"state": {"type": "string"}},
+            },
+            "task_support": "optional",
+        }],
+    }
+    store.save_mcp_catalog_snapshot(tmp, "tracker", catalog_snapshot)
+    store.close()
+    store = Store(db)
+    cached_catalogs = store.get_mcp_catalog_snapshots(tmp)
+    assert len(cached_catalogs) == 1
+    assert cached_catalogs[0]["descriptors"] == catalog_snapshot["descriptors"]
+    assert cached_catalogs[0]["stale"] is False
+    assert store.get_mcp_catalog_snapshots(tmp + "-other") == []
+    assert store.mark_mcp_catalogs_stale(tmp) == 1
+    assert store.get_mcp_catalog_snapshots(tmp)[0]["stale"] is True
+    assert store.mark_mcp_catalog_stale(tmp, "tracker", "TimeoutError")
+    assert store.get_mcp_catalog_snapshots(tmp)[0]["last_error"] == "TimeoutError"
+    try:
+        store.save_mcp_catalog_snapshot(
+            tmp, "tracker", {**catalog_snapshot, "server_identity": "other-server"},
+        )
+        raise AssertionError("Catalog identity must match its configured server ID")
+    except ValueError:
+        pass
+    try:
+        store.save_mcp_catalog_snapshot(
+            tmp, "tracker", {**catalog_snapshot, "access_token": "must-not-store"},
+        )
+        raise AssertionError("Credential fields must not enter the MCP catalog")
+    except ValueError:
+        pass
+    with store.db:
+        store.db.execute(
+            "UPDATE mcp_catalog_snapshots SET payload = ? "
+            "WHERE project_root = ? AND server_name = ?",
+            ("tampered", os.path.realpath(os.path.abspath(tmp)), "tracker"),
+        )
+    assert store.get_mcp_catalog_snapshots(tmp) == []
+    print("✅ MCP catalogs persist by project, verify hashes, and mark stale without secrets")
+
     # ── 8a. Task lifecycle events persist separately from conversation text ──
     task_event = {
         "schema_version": "1.0",

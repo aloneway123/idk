@@ -51,6 +51,29 @@ async def main():
     )
     assert form_config["bearer_token_env_var"] == "DOCS_API_KEY"
     assert form_config["env_http_headers"] == {"X-API-Key": "DOCS_API_KEY"}
+    assert "protocol_generation" not in form_config
+    modern_stdio_config = build_server_config(
+        transport="stdio",
+        endpoint="python",
+        protocol_generation="modern",
+    )
+    assert modern_stdio_config["protocol_generation"] == "modern"
+    modern_http_config = build_server_config(
+        transport="streamable_http",
+        endpoint="https://mcp.example.test/mcp",
+        protocol_generation="modern",
+        oauth=False,
+        bearer_env="DOCS_API_KEY",
+    )
+    assert modern_http_config["protocol_generation"] == "modern"
+    modern_oauth_config = build_server_config(
+        transport="streamable_http",
+        endpoint="https://mcp.example.test/mcp",
+        protocol_generation="modern",
+        oauth=True,
+    )
+    assert modern_oauth_config["protocol_generation"] == "modern"
+    assert "oauth" in modern_oauth_config
     pre_registered_config = build_server_config(
         transport="streamable_http",
         endpoint="https://mcp.example.test/mcp",

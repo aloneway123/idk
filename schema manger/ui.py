@@ -146,6 +146,7 @@ def build_server_config(
     *,
     transport: str,
     endpoint: str,
+    protocol_generation: str = "legacy",
     description: str = "",
     args_text: str = "",
     env_json: str = "",
@@ -161,7 +162,11 @@ def build_server_config(
     env_headers_json: str = "",
 ) -> dict[str, Any]:
     """Validate form values and produce the config dict the MCP manager stores."""
+    if protocol_generation not in {"legacy", "modern"}:
+        raise ValueError("Choose a supported MCP protocol generation.")
     config: dict[str, Any] = {"transport": transport}
+    if protocol_generation == "modern":
+        config["protocol_generation"] = "modern"
     if (description or "").strip():
         config["description"] = description.strip()
 
@@ -1141,6 +1146,12 @@ class AgentApp(App):
                                     value="stdio",
                                     allow_blank=False,
                                     id="mcp-transport",
+                                )
+                                yield Select(
+                                    [("Legacy MCP", "legacy"), ("Modern MCP (stateless)", "modern")],
+                                    value="legacy",
+                                    allow_blank=False,
+                                    id="mcp-protocol-generation",
                                 )
                                 yield Input(placeholder="Command or HTTPS MCP endpoint URL", id="mcp-endpoint")
                                 with Vertical(id="mcp-stdio-fields"):
@@ -2770,6 +2781,7 @@ class AgentApp(App):
         config = build_server_config(
             transport=str(self.query_one("#mcp-transport", Select).value),
             endpoint=self._form_value("#mcp-endpoint"),
+            protocol_generation=str(self.query_one("#mcp-protocol-generation", Select).value),
             description=self._form_value("#mcp-description"),
             args_text=self.query_one("#mcp-args", Input).value,
             env_json=self._form_value("#mcp-env"),
