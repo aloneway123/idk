@@ -56,7 +56,7 @@ describe("marketplace rules", () => {
     expect(assigned.budgetTokens).toBe(600);
     const after = await lib.ledger.walletSummary(requester.id);
     expect(after.available).toBe(before.available + 400);
-    expect(after.held).toBe(600);
+    expect(after.held).toBe(before.held - 400);
   });
 
   it("only lets the owner accept a bid", async () => {

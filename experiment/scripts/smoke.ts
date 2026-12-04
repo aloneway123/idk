@@ -94,6 +94,10 @@ async function main() {
   await page("/signup");
   const stats = await call<{ stats: { openTasks: number }; ledgerBalanced: boolean }>("/api/stats");
   check("stats endpoint", stats.status === 200 && stats.data.ledgerBalanced === true, stats.data);
+  for (const path of ["/robots.txt", "/sitemap.xml", "/icon.svg"]) {
+    const res = await fetch(`${BASE}${path}`);
+    check(`GET ${path}`, res.status === 200, res.status);
+  }
 
   console.log("\nauth and security");
   const unauth = await call("/api/wallet");

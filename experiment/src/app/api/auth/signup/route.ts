@@ -15,5 +15,5 @@ export const POST = apiRoute(
     const wallet = await walletSummary(user.id);
     return setSessionCookies(ok({ user, wallet }, 201), session.token, session.csrf, session.expires);
   },
-  { rate: { limit: 8, windowSec: 3600 } },
+  { rate: { limit: 30, windowSec: 3600 } },
 );

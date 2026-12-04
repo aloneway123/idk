@@ -221,7 +221,8 @@ return `{ error, code, details }` on failure.
   own isolated embedded Postgres.
 - `npm run smoke` drives the real HTTP surface: signup, CSRF rejection, escrow, bidding,
   acceptance refunds, compute, delivery privacy, approval payouts, cash out, admin actions, and
-  every rendered page.
+  every rendered page. Each run creates three accounts, so it consumes part of the per-IP signup
+  quota (30 per hour). Wait for the window to roll over if you run it repeatedly.
 
 ## Security notes
 
