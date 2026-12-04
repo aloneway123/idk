@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
 from typing import Any, cast
 
-from .base import Dependency
-from .introspection import get_dependency_parameters, get_signature
+from .base import Dependency, Provider
+from .introspection import _callable_name, get_dependency_parameters, get_signature
 
 _stack: ContextVar[AsyncExitStack] = ContextVar("uncalled_for_stack")
 
@@ -52,7 +52,7 @@ class Frame:
         if name in self.resolving:
             chain = " -> ".join([*self.resolving, name])
             raise CycleError(
-                f"Circular argument reference in {self.function.__qualname__}: {chain}"
+                f"Circular argument reference in {_callable_name(self.function)}: {chain}"
             )
 
         if name in self.provided:
@@ -60,7 +60,7 @@ class Frame:
 
         if provided_only:
             raise LookupError(
-                f"{self.function.__qualname__} received no argument named {name!r}"
+                f"{_callable_name(self.function)} received no argument named {name!r}"
             )
 
         if name in self.failures:
@@ -73,11 +73,11 @@ class Frame:
             parameter = get_signature(self.function).parameters.get(name)
             if parameter is None:
                 raise LookupError(
-                    f"{self.function.__qualname__} has no parameter named {name!r}"
+                    f"{_callable_name(self.function)} has no parameter named {name!r}"
                 )
             if parameter.default is inspect.Parameter.empty:
                 raise LookupError(
-                    f"{self.function.__qualname__} received no value for "
+                    f"{_callable_name(self.function)} received no value for "
                     f"parameter {name!r}"
                 )
             return parameter.default
@@ -111,7 +111,7 @@ def current_frame() -> Frame:
 def frame_scope(
     function: Callable[..., Any],
     provided: dict[str, Any] | None = None,
-) -> Iterator[Frame]:
+) -> Generator[Frame]:
     """Make a frame for one call of *function* and set it as the current frame.
 
     *provided* holds the arguments the caller passed, which take precedence
@@ -125,20 +125,29 @@ def frame_scope(
         _current_frame.reset(token)
 
 
-class _CallArgument(Dependency[Any]):
+class _CallArgument(Provider[Any]):
     """Dependency on one argument of the outer function."""
 
     parameter: str | None
     optional: bool
+    default: Any
 
-    def __init__(self, parameter: str | None = None, optional: bool = False) -> None:
+    def __init__(
+        self,
+        parameter: str | None = None,
+        optional: bool = False,
+        default: Any = inspect.Parameter.empty,
+    ) -> None:
+        if optional and default is not inspect.Parameter.empty:
+            raise TypeError("CallArgument takes optional or default, not both")
         self.parameter = parameter
         self.optional = optional
+        self.default = default
 
     def for_parameter(self, name: str) -> Dependency[Any]:
         if self.parameter is not None:
             return self
-        return type(self)(name, self.optional)
+        return type(self)(name, self.optional, self.default)
 
     async def __aenter__(self) -> Any:
         if self.parameter is None:
@@ -153,10 +162,17 @@ class _CallArgument(Dependency[Any]):
         except LookupError:
             if self.optional:
                 return None
+            if self.default is not inspect.Parameter.empty:
+                return self.default
             raise
 
 
-def CallArgument(parameter: str | None = None, optional: bool = False) -> Any:
+def CallArgument(
+    parameter: str | None = None,
+    optional: bool = False,
+    *,
+    default: Any = inspect.Parameter.empty,
+) -> Any:
     """Declare a dependency on an argument of the outer function.
 
     The value is whatever the outer function receives for *parameter* on this
@@ -167,6 +183,11 @@ def CallArgument(parameter: str | None = None, optional: bool = False) -> Any:
     on. Set *optional* to True to get None when the outer function has no such
     argument. References that form a cycle raise ``CycleError``, which
     *optional* does not suppress.
+
+    A reference to a parameter the outer function does not declare becomes a
+    keyword-only parameter of ``without_dependencies(outer)``, unless it is
+    *optional*. Give it a *default* to make that parameter optional; the
+    reference also yields *default* when no value arrives.
 
     Do not use this inside a ``Shared`` factory. A shared value outlives the
     call that built it, so it must not read that call's arguments.
@@ -179,4 +200,4 @@ def CallArgument(parameter: str | None = None, optional: bool = False) -> Any:
         async def show(user_id: str, account: Account = Depends(get_account)):
             ...
     """
-    return cast(Any, _CallArgument(parameter, optional))
+    return cast(Any, _CallArgument(parameter, optional, default))

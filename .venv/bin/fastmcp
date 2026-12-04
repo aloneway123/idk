@@ -1,4 +1,6 @@
-#!/workspaces/idk/.venv/bin/python3.12
+#!/bin/sh
+'''exec' "/workspaces/idk/schema manger/../.venv/bin/python" "$0" "$@"
+' '''
 # -*- coding: utf-8 -*-
 import re
 import sys

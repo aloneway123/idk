@@ -85,12 +85,12 @@ class FailingInitSession(FakeSession):
         ])
 
 
-class LocalTaskHTTPProtocol:
+class LocalLegacyHTTPProtocol:
     def __init__(self) -> None:
         self.sessions = []
-        self.task_status_sessions = []
+        self.tool_list_sessions = []
         self.resumption_ids = []
-        self.pending_task_request_id = None
+        self.pending_request_id = None
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -119,15 +119,8 @@ class LocalTaskHTTPProtocol:
             self.resumption_ids.append(event_id)
             response = {
                 "jsonrpc": "2.0",
-                "id": self.pending_task_request_id,
-                "result": {
-                    "taskId": "offline-task-1",
-                    "status": "working",
-                    "createdAt": "2026-11-28T00:00:00Z",
-                    "lastUpdatedAt": "2026-11-28T00:00:00Z",
-                    "ttl": None,
-                    "pollInterval": 1000,
-                },
+                "id": self.pending_request_id,
+                "result": {"tools": []},
             }
             body = (
                 f"id: {event_id}\nevent: message\ndata: "
@@ -159,11 +152,8 @@ class LocalTaskHTTPProtocol:
             self.sessions.append(session_id)
             result = {
                 "protocolVersion": request.get("params", {}).get("protocolVersion", "2025-11-25"),
-                "capabilities": {
-                    "tools": {},
-                    "tasks": {"requests": {"tools": {"call": {}}}},
-                },
-                "serverInfo": {"name": "offline-task-fixture", "version": "1.0"},
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "offline-legacy-fixture", "version": "1.0"},
             }
             body = json.dumps({
                 "jsonrpc": "2.0", "id": request["id"], "result": result,
@@ -179,35 +169,10 @@ class LocalTaskHTTPProtocol:
             return
 
         if method == "tools/list":
-            body = json.dumps({
-                "jsonrpc": "2.0", "id": request["id"], "result": {"tools": []},
-            }).encode("utf-8")
-            await respond(200, body)
-            return
-
-        if method == "tasks/get":
-            self.task_status_sessions.append(session_id)
-            if session_id == "offline-session-1":
-                await respond(404)
-                return
-            self.pending_task_request_id = request["id"]
-            body = b"id: offline-task-event-1\nevent: message\ndata:\n\n"
+            self.tool_list_sessions.append(session_id)
+            self.pending_request_id = request["id"]
+            body = b"id: offline-tools-event-1\nevent: message\ndata:\n\n"
             await respond(200, body, ((b"content-type", b"text/event-stream"),))
-            return
-
-        if method == "tasks/cancel":
-            result = {
-                "taskId": "offline-task-1",
-                "status": "cancelled",
-                "createdAt": "2026-11-28T00:00:00Z",
-                "lastUpdatedAt": "2026-11-28T00:00:00Z",
-                "ttl": None,
-                "pollInterval": 1000,
-            }
-            body = json.dumps({
-                "jsonrpc": "2.0", "id": request["id"], "result": result,
-            }).encode("utf-8")
-            await respond(200, body)
             return
 
         await respond(400, json.dumps({
@@ -359,6 +324,7 @@ async def main() -> None:
 
     public_callback = mcp_runtime.LoopbackOAuthCallback(
         "https://agent.example.test/oauth/callback",
+        local_port=0,
     )
     published_urls = []
 
@@ -374,29 +340,35 @@ async def main() -> None:
         assert published_urls == [
             "https://login.example.test/authorize?state=public-state",
         ]
-        rejected_status, _ = await mcp_runtime.LoopbackOAuthCallback.accept_public_callback({
-            "code": ["wrong"],
-            "state": ["wrong-state"],
-        })
-        assert rejected_status == 400
-        import chainlit_server
+        public_port = public_callback._server.sockets[0].getsockname()[1]
 
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=chainlit_server.app),
-            base_url="https://agent.example.test",
-        ) as client:
-            response = await client.get("/oauth/callback", params={
-                "code": "auth-code",
-                "state": "public-state",
-                "iss": "https://login.example.test/",
-            })
-        assert response.status_code == 200
-        assert response.text.startswith("Authorization complete")
-        replay_status, _ = await mcp_runtime.LoopbackOAuthCallback.accept_public_callback({
-            "code": ["replayed-code"],
-            "state": ["public-state"],
+        async def send_public_callback(parameters: dict[str, str]) -> bytes:
+            reader, writer = await asyncio.open_connection("127.0.0.1", public_port)
+            query = urlencode(parameters)
+            writer.write(
+                f"GET /oauth/callback?{query} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{public_port}\r\n\r\n".encode("ascii"),
+            )
+            await writer.drain()
+            response = await reader.read()
+            writer.close()
+            await writer.wait_closed()
+            return response
+
+        rejected = await send_public_callback({"code": "wrong", "state": "wrong-state"})
+        assert b"400 Bad Request" in rejected
+        accepted = await send_public_callback({
+            "code": "auth-code",
+            "state": "public-state",
+            "iss": "https://login.example.test/",
         })
-        assert replay_status == 400
+        assert b"200 OK" in accepted
+        assert b"Authorization complete" in accepted
+        replay = await send_public_callback({
+            "code": "replayed-code",
+            "state": "public-state",
+        })
+        assert b"400 Bad Request" in replay
         result = await public_callback.wait_for_callback()
         assert (result.code, result.state, result.issuer) == (
             "auth-code", "public-state", "https://login.example.test/",
@@ -823,7 +795,7 @@ async def main() -> None:
             try:
                 await capability_manager.connect(["task-capable"])
                 capability_connection = capability_manager._connections["task-capable"]
-                assert capability_connection.task_call_mode == mcp_runtime.mcp_types.TASK_OPTIONAL
+                assert not capability_connection.tasks_extension_supported
                 capability_connection.remote_task_ids.add("status-notification-task")
                 timestamp = datetime.now(timezone.utc).isoformat()
                 status_notification = mcp_runtime.mcp_types.TaskStatusNotification.model_validate({
@@ -838,7 +810,7 @@ async def main() -> None:
                     },
                 })
                 await fake_sessions[-1].message_handler(
-                    mcp_runtime.mcp_types.ServerNotification(status_notification),
+                    SimpleNamespace(root=status_notification),
                 )
                 await capability_connection.wait_for_task_status(
                     "status-notification-task", 0.1,
@@ -1108,7 +1080,7 @@ async def main() -> None:
                 "method": "notifications/tools/list_changed",
             })
             await fake_session.message_handler(
-                mcp_runtime.mcp_types.ServerNotification(list_changed_notification),
+                SimpleNamespace(root=list_changed_notification),
             )
             await asyncio.wait_for(connection.catalog_refresh_completed.wait(), timeout=1)
             assert connection.catalog_revision == revision_before_notification + 1
@@ -1195,7 +1167,8 @@ async def main() -> None:
             dead_connection = mcp_runtime.MCPServerConnection(
                 name="tracker", tool_names=[],
             )
-            dead_connection.task_call_mode = mcp_runtime.mcp_types.TASK_OPTIONAL
+            dead_connection.protocol_generation = "modern:2026-07-28"
+            dead_connection.tasks_extension_supported = True
             dead_connection.worker_task = asyncio.create_task(asyncio.sleep(0))
             await dead_connection.worker_task
             dead_close_modes = []
@@ -1208,7 +1181,8 @@ async def main() -> None:
             new_connection = mcp_runtime.MCPServerConnection(
                 name="tracker", tool_names=[],
             )
-            new_connection.task_call_mode = mcp_runtime.mcp_types.TASK_OPTIONAL
+            new_connection.protocol_generation = "modern:2026-07-28"
+            new_connection.tasks_extension_supported = True
             new_connection.worker_task = asyncio.create_task(asyncio.Event().wait())
             new_connection_close_modes = []
 
@@ -1247,7 +1221,8 @@ async def main() -> None:
             failed_connection = mcp_runtime.MCPServerConnection(
                 name="tracker", tool_names=[],
             )
-            failed_connection.task_call_mode = mcp_runtime.mcp_types.TASK_OPTIONAL
+            failed_connection.protocol_generation = "modern:2026-07-28"
+            failed_connection.tasks_extension_supported = True
             failed_connection.worker_task = asyncio.create_task(asyncio.Event().wait())
             failed_connection_close_modes = []
 
@@ -1274,7 +1249,8 @@ async def main() -> None:
             recovered_connection = mcp_runtime.MCPServerConnection(
                 name="tracker", tool_names=[],
             )
-            recovered_connection.task_call_mode = mcp_runtime.mcp_types.TASK_OPTIONAL
+            recovered_connection.protocol_generation = "modern:2026-07-28"
+            recovered_connection.tasks_extension_supported = True
             recovered_connection.worker_task = asyncio.create_task(asyncio.Event().wait())
             recovered_connection_close_modes = []
 
@@ -1311,22 +1287,22 @@ async def main() -> None:
             assert "lost-session-task" in recovered_connection.remote_task_ids
             try:
                 await recovery_manager._task_request(
-                    "tracker", "start_tool_task", "slow_operation", {},
+                    "tracker", "call_tool", "slow_operation", {},
                 )
-                raise AssertionError("ambiguous task creation must not be replayed")
+                raise AssertionError("ambiguous modern tools/call must not be replayed")
             except AssertionError as error:
                 assert "Unexpected recovered request" in str(error)
             assert reconnect_attempts == ["tracker"]
             await recovery_manager.close()
             assert recovered_connection_close_modes == [False]
-            print("✅ Failed status requests reconnect once without replaying task creation")
+            print("✅ Failed task status requests reconnect without replaying tools/call")
 
-            local_protocol = LocalTaskHTTPProtocol()
-            original_async_client = httpx.AsyncClient
+            local_protocol = LocalLegacyHTTPProtocol()
+            original_async_client = mcp_runtime.httpx2.AsyncClient
 
             def local_async_client(**kwargs):
                 return original_async_client(
-                    transport=httpx.ASGITransport(app=local_protocol),
+                    transport=mcp_runtime.httpx2.ASGITransport(app=local_protocol),
                     **kwargs,
                 )
 
@@ -1334,6 +1310,7 @@ async def main() -> None:
             local_http_manager._server_configs = {
                 "protocol": {
                     "transport": "streamable_http",
+                    "protocol_generation": "legacy",
                     "url": "http://127.0.0.1/mcp",
                     "oauth": False,
                 },
@@ -1342,26 +1319,18 @@ async def main() -> None:
             mcp_runtime.ClientSession = _REAL_CLIENT_SESSION
             try:
                 with (
-                    patch.object(mcp_runtime.httpx, "AsyncClient", side_effect=local_async_client),
+                    patch.object(mcp_runtime.httpx2, "AsyncClient", side_effect=local_async_client),
                     patch.object(sdk_streamable_http, "MAX_RECONNECTION_ATTEMPTS", 1),
                     patch.object(sdk_streamable_http, "DEFAULT_RECONNECTION_DELAY_MS", 0),
                 ):
                     await local_http_manager.connect(["protocol"])
-                    assert local_http_manager._connections[
+                    assert not local_http_manager._connections[
                         "protocol"
-                    ].task_call_mode == mcp_runtime.mcp_types.TASK_OPTIONAL
-                    local_task_status = await local_http_manager._task_request(
-                        "protocol", "get_task", "offline-task-1",
-                    )
-                    assert local_task_status.taskId == "offline-task-1"
-                    assert local_task_status.status == "working"
-                    assert local_protocol.sessions == [
-                        "offline-session-1", "offline-session-2",
-                    ]
-                    assert local_protocol.task_status_sessions == [
-                        "offline-session-1", "offline-session-2",
-                    ]
-                    assert local_protocol.resumption_ids == ["offline-task-event-1"]
+                    ].tasks_extension_supported
+                    assert local_http_manager._connections["protocol"].tool_names == []
+                    assert local_protocol.sessions == ["offline-session-1"]
+                    assert local_protocol.tool_list_sessions == ["offline-session-1"]
+                    assert local_protocol.resumption_ids == ["offline-tools-event-1"]
                     await local_http_manager.close()
             finally:
                 mcp_runtime.streamable_http_client = fake_http_client
@@ -1372,34 +1341,35 @@ async def main() -> None:
             task_connection = mcp_runtime.MCPServerConnection(
                 name="task-server", tool_names=[],
             )
-            task_connection.task_call_mode = mcp_runtime.mcp_types.TASK_OPTIONAL
+            task_connection.protocol_generation = "modern:2026-07-28"
+            task_connection.tasks_extension_supported = True
             task_connection.worker_task = asyncio.create_task(asyncio.Event().wait())
             task_request_operations = []
 
             async def fake_task_request(operation, *arguments):
                 task_request_operations.append(operation)
                 if operation == "call_tool":
+                    remote_name = arguments[0]
+                    if remote_name == "slow_operation":
+                        return SimpleNamespace(
+                            result_type="task", task_id="durable-task-1", status="working",
+                            ttl_ms=60_000, poll_interval_ms=1,
+                        )
                     return SimpleNamespace(
+                        result_type="complete",
                         content=[SimpleNamespace(text="foreground result")],
-                        structuredContent=None,
-                        isError=False,
-                    )
-                if operation == "start_tool_task":
-                    return SimpleNamespace(
-                        taskId="durable-task-1", status="working",
-                        ttl=60_000, pollInterval=1,
+                        structured_content=None,
+                        is_error=False,
                     )
                 if operation == "get_task":
-                    return SimpleNamespace(status="completed", pollInterval=1)
-                if operation == "get_task_result":
                     return SimpleNamespace(
-                        result={
-                            "content": [{"type": "text", "text": "completed remotely"}],
-                        },
-                        isError=False,
+                        status="completed", poll_interval_ms=1,
+                        result={"content": [{"type": "text", "text": "completed remotely"}]},
                     )
                 if operation == "cancel_task":
-                    return SimpleNamespace(status="cancelled")
+                    return SimpleNamespace()
+                if operation == "update_task":
+                    return SimpleNamespace()
                 if operation == "close":
                     return None
                 raise AssertionError(f"Unexpected MCP task request: {operation} {arguments}")
@@ -1423,9 +1393,6 @@ async def main() -> None:
                     name="slow_operation",
                     description="Run a slow operation.",
                     inputSchema={"type": "object", "properties": {}},
-                    execution=SimpleNamespace(
-                        taskSupport=mcp_runtime.mcp_types.TASK_OPTIONAL,
-                    ),
                 ),
             )
             task_context = make_context(root)
@@ -1474,39 +1441,8 @@ async def main() -> None:
                 "input": {},
             }, foreground_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
             assert not foreground_result.is_error, foreground_result.result_message.content
-            assert task_request_operations[-1] == "call_tool"
-            assert "start_tool_task" in task_request_operations
-            print("✅ MCP tools without execution.taskSupport remain foreground-only")
-
-            unsupported_connection = mcp_runtime.MCPServerConnection(
-                name="task-server-without-capability",
-                tool_names=[],
-            )
-            required_tool = task_session._make_tool(
-                "task-server-without-capability",
-                unsupported_connection,
-                SimpleNamespace(
-                    name="required_operation",
-                    description="Requires task execution.",
-                    inputSchema={"type": "object", "properties": {}},
-                    execution=SimpleNamespace(
-                        taskSupport=mcp_runtime.mcp_types.TASK_REQUIRED,
-                    ),
-                ),
-            )
-            required_context = make_context(root)
-            required_context.active_mcp_tool_names = {required_tool.name}
-            register(required_tool)
-            request_count_before_required_call = len(task_request_operations)
-            required_result = await execute_tool({
-                "id": "mcp-required-without-capability",
-                "name": required_tool.name,
-                "input": {},
-            }, required_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
-            assert required_result.is_error
-            assert "requires task execution" in required_result.result_message.content
-            assert len(task_request_operations) == request_count_before_required_call
-            print("✅ Required MCP Tasks fail closed when server capability is absent")
+            assert task_request_operations.count("call_tool") == 2
+            print("✅ Server-directed task result creates a handle; complete result stays foreground")
 
             recovery_context = make_context(root)
             recovery_context.session_id = "mcp-task-search-recovery"
@@ -1546,9 +1482,8 @@ async def main() -> None:
             search_recovery_connection = mcp_runtime.MCPServerConnection(
                 name="tracker", tool_names=[],
             )
-            search_recovery_connection.task_call_mode = (
-                mcp_runtime.mcp_types.TASK_OPTIONAL
-            )
+            search_recovery_connection.protocol_generation = "modern:2026-07-28"
+            search_recovery_connection.tasks_extension_supported = True
             search_recovery_connection.worker_task = asyncio.create_task(
                 asyncio.Event().wait(),
             )
@@ -1648,15 +1583,9 @@ async def main() -> None:
                     "input": {},
                 }, timeout_context, can_use_tool=lambda _decision: asyncio.sleep(0, result=True))
                 assert timed_out_call.is_error
-                assert len(cancellation_notifications) == 1
-                notification = cancellation_notifications[0]
-                assert isinstance(
-                    notification,
-                    mcp_runtime.mcp_types.CancelledNotification,
-                )
-                assert notification.params.requestId == 42
-                assert "may still be executing" in notification.params.reason
-                assert "best-effort" in timeout_manager._tools[
+                assert cancellation_notifications == []
+                assert not timeout_manager._connections["timeout"].tasks_extension_supported
+                assert "foreground" in timeout_manager._tools[
                     "mcp__timeout__slow_call"
                 ].description
             finally:
@@ -1665,7 +1594,7 @@ async def main() -> None:
                 mcp_runtime.stdio_client = original_bound_stdio
                 mcp_runtime.MCP_CALL_TIMEOUT_SECONDS = original_timeout
                 fake_sessions.clear()
-            print("✅ Foreground MCP timeout sends a best-effort cancellation notification")
+            print("✅ Legacy MCP timeout is surfaced in foreground without creating a task")
     finally:
         mcp_runtime.stdio_client = original_stdio_client
         mcp_runtime.streamable_http_client = original_http_client

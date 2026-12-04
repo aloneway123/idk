@@ -539,11 +539,25 @@ async def main():
         )
         poll_started = asyncio.Event()
         finish_remote = asyncio.Event()
+        cancellation_requested = asyncio.Event()
 
         async def wait_for_remote_result(_task_id):
             poll_started.set()
-            await finish_remote.wait()
-            return type("RemoteTask", (), {"status": "completed"})()
+            waiters = [asyncio.create_task(finish_remote.wait()), asyncio.create_task(cancellation_requested.wait())]
+            _finished, pending = await asyncio.wait(
+                waiters,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for waiter in pending:
+                waiter.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            return type("RemoteTask", (), {
+                "status": "cancelled" if cancellation_requested.is_set() else "completed",
+            })()
+
+        async def request_remote_cancel(_task_id):
+            cancellation_requested.set()
+            return type("CancelAck", (), {})()
 
         cancel_remote = await cancel_remote_manager.start_remote_mcp_task(
             server_name="fake-server",
@@ -561,9 +575,7 @@ async def main():
             fetch_result=lambda _task_id: asyncio.sleep(0, result=type("RemoteResult", (), {
                 "content": [], "isError": False,
             })()),
-            cancel_task=lambda _task_id: asyncio.sleep(0, result=type("RemoteTask", (), {
-                "status": "cancelled",
-            })()),
+            cancel_task=request_remote_cancel,
             result_to_text=lambda _result: "",
         )
         await asyncio.wait_for(poll_started.wait(), timeout=1)
@@ -607,7 +619,7 @@ async def main():
         )
         await asyncio.wait_for(ignored_poll_started.wait(), timeout=1)
         unconfirmed = await ignored_cancel_manager.stop(ignored_remote["task_id"])
-        assert unconfirmed["status"] == "cancel_failed", unconfirmed
+        assert unconfirmed["status"] == "cancel_requested", unconfirmed
         finish_ignored_remote.set()
         final_ignored = await ignored_cancel_manager.wait(ignored_remote["task_id"])
         assert final_ignored["status"] == "cancel_failed", final_ignored

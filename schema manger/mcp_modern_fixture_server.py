@@ -1,3 +1,5 @@
+import asyncio
+
 from fastmcp import FastMCP
 from fastmcp_tasks import TasksExtension
 
@@ -36,8 +38,13 @@ def summarize_document(document: str) -> str:
 
 @server.tool(task=True)
 async def delayed_echo(value: str) -> str:
+    await asyncio.sleep(10 if value == "cancel" else 0.05)
     return f"Echo: {value}"
 
 
+async def main() -> None:
+    await server.run_async(transport="stdio")
+
+
 if __name__ == "__main__":
-    server.run(transport="stdio")
+    asyncio.run(main())

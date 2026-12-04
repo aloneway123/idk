@@ -12,8 +12,8 @@ from contextlib import (
 from contextvars import ContextVar
 from typing import Any, ClassVar, TypeVar, cast, overload
 
-from .base import Dependency
-from .frames import _CallArgument, _stack  # pyright: ignore[reportPrivateUsage]
+from .base import Dependency, Provider
+from .frames import _CallArgument, _stack
 from .introspection import get_dependency_parameters
 
 R = TypeVar("R")
@@ -28,7 +28,7 @@ CacheKey = (
 )
 
 
-class _FunctionalDependency(Dependency[R]):
+class _FunctionalDependency(Provider[R]):
     """Base for dependencies that wrap a factory function."""
 
     factory: DependencyFactory[R]
@@ -47,9 +47,9 @@ class _FunctionalDependency(Dependency[R]):
         ),
     ) -> R:
         if isinstance(raw_value, AbstractAsyncContextManager):
-            return await stack.enter_async_context(raw_value)  # pyright: ignore[reportUnknownArgumentType]
+            return await stack.enter_async_context(raw_value)
         elif isinstance(raw_value, AbstractContextManager):
-            return stack.enter_context(raw_value)  # pyright: ignore[reportUnknownArgumentType]
+            return stack.enter_context(raw_value)
         elif inspect.iscoroutine(raw_value) or isinstance(raw_value, Awaitable):
             return await cast(Awaitable[R], raw_value)
         else:
@@ -136,11 +136,16 @@ def _binding_key(value: Any, name: str) -> Hashable:
         # key uses that name and matches the equivalent explicit form. The
         # runtime type is part of the key so that a subclass with different
         # semantics never shares an entry with the class it extends.
-        return (type(value), value.parameter or name, value.optional)
+        return (
+            type(value),
+            value.parameter or name,
+            value.optional,
+            _binding_key(value.default, name),
+        )
 
     if isinstance(value, _Depends):
         depends = cast("_Depends[Any]", value)
-        return depends._cache_key()  # pyright: ignore[reportPrivateUsage]
+        return depends._cache_key()
 
     if isinstance(value, Dependency):
         # Two custom dependencies that compare equal may still do different
@@ -156,7 +161,7 @@ def _binding_key(value: Any, name: str) -> Hashable:
 
     # The runtime type is part of the key because Python compares 1, 1.0, and
     # True as equal, and a factory can produce different results for each.
-    return ("value", cast(type[Any], type(value)), value)
+    return ("value", type(value), value)
 
 
 @overload

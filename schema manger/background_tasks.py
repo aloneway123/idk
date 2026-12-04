@@ -58,10 +58,10 @@ def process_tool_idempotency_key(context: Any, operation: str) -> str | None:
 
 
 def _remote_task_expiry(remote_task: Any) -> float | None:
-    ttl_ms = getattr(remote_task, "ttl", None)
+    ttl_ms = getattr(remote_task, "ttl_ms", getattr(remote_task, "ttl", None))
     if not isinstance(ttl_ms, int):
         return None
-    created_at = getattr(remote_task, "createdAt", None)
+    created_at = getattr(remote_task, "created_at", getattr(remote_task, "createdAt", None))
     if isinstance(created_at, str):
         try:
             created_at = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
@@ -756,6 +756,7 @@ class BackgroundTaskManager:
         poll_task: Callable[[str], Any],
         fetch_result: Callable[[str], Any],
         cancel_task: Callable[[str], Any],
+        update_task: Callable[[str, dict[str, Any]], Any] | None = None,
         result_to_text: Callable[[Any], str],
         wait_status: Callable[[str, float], Any] | None = None,
         release_task: Callable[[str], None] | None = None,
@@ -864,7 +865,7 @@ class BackgroundTaskManager:
             output_fd = os.open(output_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(output_fd)
             remote_task = await start_task()
-            remote_task_id = str(getattr(remote_task, "taskId", ""))
+            remote_task_id = str(getattr(remote_task, "task_id", getattr(remote_task, "taskId", "")))
             if not remote_task_id:
                 raise BackgroundTaskError("MCP server returned a task without an ID")
         except Exception as error:
@@ -886,9 +887,9 @@ class BackgroundTaskManager:
             status="running",
             remote_task_id=remote_task_id,
             remote_status=str(getattr(remote_task, "status", "working")),
-            remote_ttl=getattr(remote_task, "ttl", None),
+            remote_ttl=getattr(remote_task, "ttl_ms", getattr(remote_task, "ttl", None)),
             remote_expires_at=_remote_task_expiry(remote_task),
-            remote_poll_interval_ms=getattr(remote_task, "pollInterval", None),
+            remote_poll_interval_ms=getattr(remote_task, "poll_interval_ms", getattr(remote_task, "pollInterval", None)),
             deadline=time.time() + timeout_ms / 1000,
         )
         self._save(record)
@@ -896,6 +897,7 @@ class BackgroundTaskManager:
             "poll": poll_task,
             "fetch": fetch_result,
             "cancel": cancel_task,
+            "update": update_task,
             "wait_status": wait_status,
             "result_to_text": result_to_text,
             "release": release_task,
@@ -1052,9 +1054,24 @@ class BackgroundTaskManager:
                 self._save(record)
                 if remote_status in {"completed", "failed", "cancelled"}:
                     if remote_status == "completed":
-                        result = await self._remote_request_with_retries(
-                            callbacks["fetch"], record["remote_task_id"],
-                        )
+                        result = getattr(remote, "result", None)
+                        if result is None:
+                            for _attempt in range(5):
+                                remote = await self._remote_request_with_retries(
+                                    callbacks["poll"], record["remote_task_id"],
+                                )
+                                result = getattr(remote, "result", None)
+                                if result is not None:
+                                    break
+                                await asyncio.sleep(0.1)
+                        if result is None:
+                            result = await self._remote_request_with_retries(
+                                callbacks["fetch"], record["remote_task_id"],
+                            )
+                        if result is None:
+                            raise BackgroundTaskError(
+                                "Completed MCP task did not include a result payload",
+                            )
                         output = str(callbacks["result_to_text"](result))
                         encoded = output.encode("utf-8", errors="replace")
                         output_limit = int(record.get("output_limit", self.max_output_bytes))
@@ -1077,7 +1094,7 @@ class BackgroundTaskManager:
                         terminal_cause = "crash"
                         error = "Remote MCP task failed."
                     break
-                poll_ms = getattr(remote, "pollInterval", None)
+                poll_ms = getattr(remote, "poll_interval_ms", getattr(remote, "pollInterval", None))
                 interval = 1.0 if not isinstance(poll_ms, int) else poll_ms / 1000
                 interval = max(0.25, min(interval, 30))
                 wait_status = callbacks.get("wait_status")
@@ -1700,21 +1717,15 @@ class BackgroundTaskManager:
                 monitor_stop = self._monitor_stops.get(task_id)
                 remote = self._remote_task_callbacks.get(task_id)
                 if remote is not None:
-                    result = await remote["cancel"](record["remote_task_id"])
-                    remote_status = str(getattr(result, "status", "unknown"))
-                    record["remote_status"] = remote_status
-                    if remote_status != "cancelled":
-                        record.update(
-                            status="cancel_failed",
-                            error="Remote MCP server did not confirm cancellation.",
-                            terminal_cause="user_stop",
-                            completion_suppressed=True,
-                        )
-                        self._save(record)
-                        return self._public_record(record)
+                    await remote["cancel"](record["remote_task_id"])
+                    record.update(status="cancel_requested", error=None)
+                    self._save(record)
                     if watcher is not None:
-                        watcher.cancel()
-                        await asyncio.gather(watcher, return_exceptions=True)
+                        try:
+                            await asyncio.wait_for(asyncio.shield(watcher), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            pass
+                    return self._public_record(record)
                 elif monitor_stop is not None:
                     monitor_stop.set()
                 elif process is not None:

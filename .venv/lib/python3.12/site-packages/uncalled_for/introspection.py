@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from typing import Any
 
-from .base import Dependency
+from .annotations import _metadata_dependencies
+from .base import Dependency, Provided, Provider
+from .caching import FunctionCache
 
-_signature_cache: dict[Callable[..., Any], inspect.Signature] = {}
+_signature_cache: FunctionCache[inspect.Signature] = FunctionCache()
 
 
-def get_signature(function: Callable[..., Any]) -> inspect.Signature:
+def get_signature(function: Callable[..., object]) -> inspect.Signature:
     """Get a cached signature for a function."""
-    if function in _signature_cache:
-        return _signature_cache[function]
+    cached = _signature_cache.get(function)
+    if cached is not None:
+        return cached
 
     signature_attr = getattr(function, "__signature__", None)
     if isinstance(signature_attr, inspect.Signature):
@@ -26,22 +28,56 @@ def get_signature(function: Callable[..., Any]) -> inspect.Signature:
     return signature
 
 
-_parameter_cache: dict[Callable[..., Any], dict[str, Dependency[Any]]] = {}
+def _callable_name(function: Callable[..., object]) -> str:
+    """The name that an error message gives *function*.
+
+    A callable object, such as a ``functools.partial`` or an instance of a
+    class with ``__call__``, has no ``__qualname__``, so its repr names it.
+    """
+    return getattr(function, "__qualname__", None) or repr(function)
+
+
+_parameter_cache: FunctionCache[dict[str, Dependency[object]]] = FunctionCache()
 
 
 def get_dependency_parameters(
-    function: Callable[..., Any],
-) -> dict[str, Dependency[Any]]:
-    """Find parameters whose defaults are Dependency instances."""
-    if function in _parameter_cache:
-        return _parameter_cache[function]
+    function: Callable[..., object],
+) -> dict[str, Dependency[object]]:
+    """Find parameters whose values come from a dependency.
 
-    dependencies: dict[str, Dependency[Any]] = {}
+    A parameter qualifies when its default is a ``Dependency``, or when its
+    ``Annotated`` metadata holds a ``Provider``, such as ``Depends(...)``. The two
+    forms are equivalent, and a parameter may use only one of them.
+    """
+    cached = _parameter_cache.get(function)
+    if cached is not None:
+        return cached
+
+    dependencies: dict[str, Dependency[object]] = {}
     signature = get_signature(function)
+    metadata = _metadata_dependencies(function)
 
     for name, parameter in signature.parameters.items():
+        providers: list[Dependency[object]] = [
+            dependency
+            for dependency in metadata.get(name, [])
+            if isinstance(dependency, Provider)
+        ]
+        if parameter.default is Provided and not providers:
+            raise TypeError(
+                f"Parameter {name!r} of {_callable_name(function)} defaults to "
+                "Provided, but its annotation has no Provider, such as "
+                "Depends(...), to supply the value"
+            )
         if isinstance(parameter.default, Dependency):
-            dependencies[name] = parameter.default  # pyright: ignore[reportUnknownMemberType]
+            providers.append(parameter.default)
+        if len(providers) > 1:
+            raise TypeError(
+                f"Parameter {name!r} of {_callable_name(function)} declares more "
+                "than one dependency for its value"
+            )
+        if providers:
+            dependencies[name] = providers[0]
 
     _parameter_cache[function] = dependencies
     return dependencies

@@ -2,9 +2,7 @@
 import asyncio
 import os
 import tempfile
-from unittest.mock import AsyncMock, patch
 
-import chainlit_app
 from execute import execute_tool
 from registry import clear, register
 from state import AppState, FileStateCache, ToolPermissionContext
@@ -136,77 +134,6 @@ async def main():
             ]["terminal_cause"] == "natural_exit"
             assert events[-1]["message"] == "websocket ready"
         print("✅ WebSocket monitor emits frames and completes on clean close")
-
-        delivered_messages = []
-
-        class FakeMessage:
-            def __init__(self, content):
-                self.content = content
-
-            async def send(self):
-                delivered_messages.append(self.content)
-
-        websocket_event = events[-1]
-        context._pending_monitor_events = [websocket_event]
-        context._monitor_flush_scheduled = True
-        with patch.dict(os.environ, {"AGENT_MONITOR_AUTO_WAKE": "0"}), \
-             patch.object(chainlit_app.cl, "Message", FakeMessage):
-            await chainlit_app._flush_monitor_events(context)
-        assert delivered_messages
-        assert not context._store.has_pending_process_event(
-            context.session_id, root, websocket_event["event_id"],
-        )
-        print("✅ Chainlit surfaces and acknowledges a persisted Monitor event")
-
-        manager = context._background_task_manager
-        completion_events = []
-        for task_id in ("bcompletion01", "bcompletion02"):
-            record = {
-                "schema_version": "1.0",
-                "task_id": task_id,
-                "type": "local_bash",
-                "status": "completed",
-                "owner_agent_id": None,
-                "completion_event_id": f"{task_id}:completion:1",
-                "completion_acknowledged": False,
-                "completion_suppressed": False,
-                "notify_completion": True,
-                "output_file": os.path.join(root, f"{task_id}.log"),
-            }
-            manager._save(record)
-            completion_events.append({
-                "event_id": record["completion_event_id"],
-                "type": "process_completed",
-                "task_id": task_id,
-                "session_id": context.session_id,
-                "owner_agent_id": None,
-                "status": "completed",
-                "exit_code": 0,
-                "output_file": record["output_file"],
-                "sequence": 1,
-            })
-        context._agent_turn_lock = asyncio.Lock()
-        context._pending_background_events = completion_events
-        context._background_flush_scheduled = True
-        context._background_task_managers = {
-            (context.session_id, os.path.realpath(root), None): manager,
-        }
-        delivered_messages.clear()
-        with patch.object(chainlit_app.cl, "Message", FakeMessage), \
-             patch.object(chainlit_app, "_run_agent_turn", new_callable=AsyncMock) as run_turn:
-            await chainlit_app._flush_background_task_events(context)
-        assert run_turn.await_count == 1
-        assert all(task_id in run_turn.await_args.args[0] for task_id in (
-            "bcompletion01", "bcompletion02",
-        ))
-        assert all(
-            context._store.get_process_task(
-                context.session_id, root, task_id,
-            )["completion_acknowledged"]
-            for task_id in ("bcompletion01", "bcompletion02")
-        )
-        assert len(delivered_messages) == 1
-        print("✅ Chainlit coalesces simultaneous task completions into one turn")
 
         for unsafe in (
             "ws://public.example/socket",
